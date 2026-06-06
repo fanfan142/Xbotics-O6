@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -94,8 +95,8 @@ def map_by_calibration(value, v0, v1) -> int:
 
 
 # ── Smoothing ──────────────────────────────────────────────────
-SMOOTH_ALPHA = 0.25
-DEADBAND = 2
+SMOOTH_ALPHA = 0.35
+DEADBAND = 1
 
 
 class CameraTeleop:
@@ -106,9 +107,13 @@ class CameraTeleop:
         camera_service,
         o6_service,
         calib_file: str | Path | None = None,
+        max_command_hz: float = 25.0,
+        min_command_delta: float = 1.0,
     ) -> None:
         self._camera = camera_service
         self._o6 = o6_service
+        self._command_interval_s = 1.0 / max(float(max_command_hz), 1.0)
+        self._min_command_delta = max(float(min_command_delta), 0.0)
         if calib_file:
             self._calib_file = Path(calib_file)
         else:
@@ -128,6 +133,13 @@ class CameraTeleop:
 
         self._running = False
         self._lock = threading.Lock()
+        self._command_lock = threading.Lock()
+        self._target_angles: list[float] | None = None
+        self._last_sent_angles: list[float] | None = None
+        self._last_send_failed = False
+        self._control_stop = threading.Event()
+        self._control_wakeup = threading.Event()
+        self._control_thread: threading.Thread | None = None
         self._target_handedness: str = "Right"
 
         self._load_calibration()
@@ -233,10 +245,24 @@ class CameraTeleop:
         return out
 
     def start(self) -> None:
+        if self._running:
+            return
         self._running = True
+        self._control_stop.clear()
+        self._control_wakeup.clear()
+        self._control_thread = threading.Thread(target=self._control_loop, name="O6CameraTeleopControl", daemon=True)
+        self._control_thread.start()
 
     def stop(self) -> None:
         self._running = False
+        self._control_stop.set()
+        self._control_wakeup.set()
+        thread = self._control_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._control_thread = None
+        with self._command_lock:
+            self._target_angles = None
 
     def process_detection(self, detection) -> list[float] | None:
         if not self._running or detection is None or detection.landmarks is None:
@@ -259,5 +285,49 @@ class CameraTeleop:
         smoothed = self._apply_smoothing(raw)
         with self._lock:
             self._current_angles = smoothed
-        self._o6.set_angles(smoothed)
+        self._set_target_angles(smoothed)
         return list(smoothed)
+
+    def _set_target_angles(self, angles: list[int]) -> None:
+        with self._command_lock:
+            self._target_angles = [float(v) for v in angles]
+        self._control_wakeup.set()
+
+    def _control_loop(self) -> None:
+        next_send_at = time.monotonic()
+        while not self._control_stop.is_set():
+            now = time.monotonic()
+            if now < next_send_at:
+                self._control_wakeup.wait(timeout=next_send_at - now)
+                self._control_wakeup.clear()
+                continue
+
+            target = self._next_command_target()
+            if target is not None:
+                ok = self._send_command(target)
+                with self._command_lock:
+                    self._last_send_failed = not ok
+                    if ok:
+                        self._last_sent_angles = list(target)
+            next_send_at = time.monotonic() + self._command_interval_s
+
+    def _next_command_target(self) -> list[float] | None:
+        with self._command_lock:
+            if self._target_angles is None:
+                return None
+            target = list(self._target_angles)
+            if self._last_sent_angles is None:
+                return target
+            delta = max(abs(target[i] - self._last_sent_angles[i]) for i in range(6))
+            if delta < self._min_command_delta and not self._last_send_failed:
+                return None
+            return target
+
+    def _send_command(self, angles: list[float]) -> bool:
+        try:
+            try:
+                return bool(self._o6.set_angles(angles, protected=False))
+            except TypeError:
+                return bool(self._o6.set_angles(angles))
+        except Exception:
+            return False

@@ -5,6 +5,7 @@
     "interface_type": "pcan",
     "default_speed": 80,
     "default_acceleration": 60,
+    "default_torque": 50,
     "timeout_ms": 600,
     "force_timeout_ms": 1200
   },
@@ -12,6 +13,26 @@
     "theme": "dark",
     "window_title": "Xbotics O6 控制台",
     "window_width": 1440,
-    "window_height": 920
+    "window_height": 920,
+    "show_angles": true,
+    "show_effort": true,
+    "show_temperature": false,
+    "show_fault": true
+  },
+  "safety": {
+    "speed_protection_enabled": true,
+    "max_step_per_frame": 0.04,
+    "min_frame_dt_s": 0.04,
+    "overshoot_protection_enabled": true,
+    "overshoot_tolerance": 0.12,
+    "current_protection_enabled": false,
+    "max_effort_or_current": 0.0,
+    "stop_on_read_error": false
+  },
+  "action_library": {
+    "path": "runtime/action_library/manifest.json",
+    "qpos_max": 1.57,
+    "qpos_mapping": "invert",
+    "thumb_abd_mode": "same"
   }
 }

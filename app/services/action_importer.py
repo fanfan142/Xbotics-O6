@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+from app.models.action_library import JOINT_ORDER
+from app.services.trajectory_player import load_csv_trajectory
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_\-]+", "_", text.strip()).strip("_").lower()
+    return slug or "trajectory"
+
+
+def import_trajectory_csv(
+    source_csv: Path,
+    manifest_path: Path,
+    label_zh: str,
+    category: str = "导入轨迹",
+    units: str = "dataset_qpos",
+) -> dict:
+    trajectory = load_csv_trajectory(source_csv, units=units)
+    if trajectory.joint_order != JOINT_ORDER:
+        raise ValueError(f"关节顺序不匹配：{trajectory.joint_order}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    actions = manifest.setdefault("actions", [])
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    action_id = f"imported_{timestamp}_{_slugify(source_csv.stem)}"
+    target_dir = manifest_path.parent / "trajectories" / "imported"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / f"{action_id}.csv"
+    shutil.copy2(source_csv, target_path)
+
+    duration_s = float(trajectory.time_s[-1]) if len(trajectory.time_s) else 0.0
+    action = {
+        "id": action_id,
+        "label_zh": label_zh.strip() or source_csv.stem,
+        "category": category,
+        "source": str(source_csv),
+        "trajectory": target_path.relative_to(manifest_path.parent).as_posix(),
+        "frames": int(len(trajectory.points)),
+        "duration_s": round(duration_s, 6),
+        "units": units,
+        "risk": "medium",
+        "description": f"用户导入：{source_csv}",
+    }
+    actions.append(action)
+    manifest["generated_at"] = datetime.now().isoformat(timespec="seconds")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return action

@@ -7,6 +7,9 @@ Xbotics O6 控制台是一个用于控制灵心巧手 O6 的 Windows 桌面应�
 - **摄像头跟随**：实时将手部动作映射到 O6 关节
 - **猜拳互动**：识别石头/剪刀/布并驱动 O6 执行动作
 - **手势控制**：提供固定姿态的快捷控制
+- **数据集动作库**：内置 17 条从 Linkerhand Open-World Dataset 重新提取的 O6 右手六关节轨迹
+- **宏功能**：可把预设动作和数据集轨迹按顺序、次数组成队列执行
+- **软件保护**：轨迹播放统一经过速度、过冲和可选电流/力矩保护层
 - **OpenClaw 集成**：内置提示词生成入口，支持离线桥接调用
 - **可打包发布**：提供 PyInstaller 打包脚本与分发目录结构
 
@@ -17,6 +20,8 @@ Xbotics-O6/
 ├── app/                    # GUI 与业务逻辑
 ├── assets/                 # 模型与静态资源
 ├── runtime/                # 运行配置
+│   └── action_library/     # O6 数据集动作库 manifest 与 CSV 轨迹
+├── tools/                  # 数据集扫描、轨迹提取、O6 状态探测脚本
 ├── prompt_version/         # OpenClaw 离线控制包模板
 ├── build_dist.py           # 一键打包脚本
 ├── xbotics2.spec           # PyInstaller 配置
@@ -108,6 +113,40 @@ python -c "import sys, pathlib; p=pathlib.Path('prompt_version/vendor').resolve(
 python main.py
 ```
 
+或直接双击/运行：
+
+```powershell
+.\run.bat
+```
+
+## 动作库、宏和保护
+
+运行时动作库位于：
+
+```text
+runtime/action_library/manifest.json
+runtime/action_library/trajectories/*.csv
+```
+
+当前 manifest 包含 17 条 O6 右手轨迹，来源为官方 `Linkerhand-Open-World-Dataset/linkerhand+linkerarm`。轨迹仍保留 `dataset_qpos` 单位，播放前会按 `runtime/config.json` 中的 `action_library.qpos_mapping = "invert"` 映射到 Linkerbot SDK 的 0-100 角度命令。
+
+应用内 `设置 -> 导入轨迹` 支持导入同样列格式的 CSV，并会自动追加到 `runtime/action_library/manifest.json`；`刷新动作库` 会重新加载左侧动作库列表。
+
+重新扫描和提取：
+
+```powershell
+python tools/scan_open_world_dataset.py --dataset-root "<dataset-root>" --out "../artifacts/dataset_scan"
+python tools/extract_o6_action_library.py --dataset-root "<dataset-root>/linkerhand+linkerarm" --artifacts-out "../artifacts/action_extraction" --runtime-out "runtime/action_library"
+```
+
+实机上电后可先探测 SDK 可读字段：
+
+```powershell
+python tools/inspect_o6_snapshot.py --out-dir "../artifacts"
+```
+
+首次执行数据集轨迹建议空载、低速，并确认手指夹点附近没有异物或手指。
+
 ## OpenClaw 集成
 
 应用内的 **“OpenClaw 调用说明”** 按钮会读取 `prompt_version/PROMPT.md`，自动替换路径占位符 `__PROMPT_VERSION_DIR__`，并展示可直接复制的完整提示词。
@@ -121,6 +160,14 @@ python main.py
 - `vendor/linkerbot/`
 
 仓库默认不包含 `tools/o6_bridge.exe`。如需完全离线运行，可在发布阶段额外放入该可执行文件。
+
+## 测试
+
+只运行本项目测试，避免从资料仓库外层误收集其他 SDK/第三方测试：
+
+```powershell
+python -m pytest -q tests
+```
 
 ## 打包发布
 
@@ -141,7 +188,9 @@ python build_dist.py
 - `dist/Xbotics_O6控制台/`
 - `dist/Xbotics_O6控制台.zip`
 
-其中包含主程序、运行依赖、`prompt_version/` 以及 `README.txt`。
+其中包含主程序、运行依赖、`runtime/`、`assets/`、`prompt_version/` 以及 `README.txt`。
+
+发布建议：源码提交到 Git 仓库，`dist/` 和 `build/` 保持忽略；zip/exe 作为 GitHub Release 附件上传，不直接提交到仓库。
 
 ## 常见问题
 

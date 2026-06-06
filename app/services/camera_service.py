@@ -4,6 +4,7 @@ import math
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,25 @@ class HandDetection:
     landmarks: list
     handedness: str
     gesture: Optional[str]
+
+
+def _model_path() -> Path:
+    cache_path = Path.home() / ".cache" / "mediapipe" / "hand_landmarker.task"
+    if cache_path.exists():
+        return cache_path
+    if MODEL_PATH.exists():
+        try:
+            import shutil
+
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(MODEL_PATH, cache_path)
+            return cache_path
+        except Exception:
+            return MODEL_PATH
+    return MODEL_PATH
+
+
+_MODEL_PATH = _model_path()
 
 
 def _landmark_xyz(landmarks, idx: int) -> tuple[float, float, float]:
@@ -135,12 +155,16 @@ class GestureDebouncer:
 class CameraService:
     """摄像头服务：捕获画面 + MediaPipe 手势检测"""
 
-    def __init__(self, camera_index: int = 0) -> None:
+    def __init__(self, camera_index: int = 0, detection_fps: float = 12.0, detection_max_width: int = 640) -> None:
         self.camera_index = camera_index
+        self._detection_interval_s = 1.0 / max(float(detection_fps), 1.0)
+        self._detection_max_width = max(int(detection_max_width), 160)
         self._cap: Optional[cv2.VideoCapture] = None
         self._hand_landmarker = None
         self._running = False
         self._lock = threading.Lock()
+        self._last_detection: HandDetection | None = None
+        self._last_detection_at = 0.0
         self.last_error: Optional[str] = None
 
     @property
@@ -151,21 +175,22 @@ class CameraService:
         if self._running:
             return True
         self.last_error = None
+        self._last_detection = None
+        self._last_detection_at = 0.0
         self._cap = cv2.VideoCapture(self.camera_index)
         if not self._cap.isOpened():
             self._cap.release()
             self._cap = None
             self.last_error = "camera open failed"
             return False
-
-        if MODEL_PATH.exists():
+        if _MODEL_PATH.exists():
             try:
                 from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions
                 from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTaskRunningMode
                 from mediapipe.tasks.python.core.base_options import BaseOptions
 
                 options = HandLandmarkerOptions(
-                    base_options=BaseOptions(model_asset_path=str(MODEL_PATH)),
+                    base_options=BaseOptions(model_asset_path=str(_MODEL_PATH)),
                     running_mode=VisionTaskRunningMode.IMAGE,
                     num_hands=1,
                 )
@@ -175,7 +200,7 @@ class CameraService:
                 self.last_error = str(exc)
         else:
             self._hand_landmarker = None
-            self.last_error = f"hand model missing: {MODEL_PATH.as_posix()}"
+            self.last_error = f"hand model missing: {_MODEL_PATH.as_posix()}"
 
         self._running = True
         return True
@@ -199,14 +224,19 @@ class CameraService:
             ret, frame = self._cap.read()
             if not ret:
                 return None
-            detection = self._detect_hand(frame, mirrored)
-            return frame, detection
+            now = time.monotonic()
+            if now - self._last_detection_at >= self._detection_interval_s:
+                self._last_detection = self._detect_hand(frame, mirrored)
+                self._last_detection_at = now
+            return frame, self._last_detection
 
     def _detect_hand(self, frame: np.ndarray, mirrored: bool = False) -> HandDetection | None:
         if self._hand_landmarker is None:
             return None
         try:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            detect_frame = self._resize_for_detection(frame)
+            rgb = cv2.cvtColor(detect_frame, cv2.COLOR_BGR2RGB)
+            rgb = np.ascontiguousarray(rgb)
             from mediapipe import Image as MPImage, ImageFormat
 
             mp_image = MPImage(image_format=ImageFormat.SRGB, data=rgb)
@@ -222,6 +252,14 @@ class CameraService:
         except Exception as exc:
             self.last_error = str(exc)
         return None
+
+    def _resize_for_detection(self, frame: np.ndarray) -> np.ndarray:
+        height, width = frame.shape[:2]
+        if width <= self._detection_max_width:
+            return frame
+        scale = self._detection_max_width / float(width)
+        size = (self._detection_max_width, max(1, int(height * scale)))
+        return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
     def __del__(self) -> None:
         self.stop()

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import threading
 import time
 from pathlib import Path
 
@@ -9,8 +9,8 @@ from PySide6.QtCore import QThread, Signal, Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QSizePolicy, QTabWidget,
+    QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QSizePolicy, QScrollArea, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -22,8 +22,16 @@ from app.constants import (
     PROMPT_VERSION_SOURCE_DIR,
     RUNTIME_CONFIG_PATH,
 )
+from app.models.config_models import AppConfig, load_app_config, save_app_config
+from app.services.action_importer import import_trajectory_csv
+from app.services.action_library_service import ActionLibraryService
 from app.services.camera_service import annotate_hand_overlay
-from app.services.o6_service import O6Service
+from app.services.macro_service import MacroService
+from app.services.o6_service import O6Service, O6DeviceState, PRESET_ACTIONS
+from app.services.safety import SafetyConfig
+from app.services.trajectory_player import TrajectoryPlayer
+from app.ui.widgets.macro_dialog import MacroDialog
+from app.ui.widgets.settings_dialog import SettingsDialog
 
 APP_STYLE = """
 QWidget {
@@ -41,13 +49,23 @@ QPushButton {
 QPushButton:hover { background: #f1f5f9; border-color: #94a3b8; }
 QPushButton:pressed { background: #e2e8f0; }
 QPushButton#GestureBtn {
-    min-width: 80px; min-height: 52px;
-    font-size: 13px;
+    min-width: 68px; min-height: 38px;
+    font-size: 12px;
     background: #ffffff; color: #0f172a;
     border: 1px solid #cbd5e1;
+    padding: 5px 8px;
 }
 QPushButton#GestureBtn[high_risk="true"] {
     background: #fff7f7; color: #9f1239; border: 1px solid #fecdd3;
+}
+QPushButton#DatasetActionBtn {
+    min-width: 68px; min-height: 36px;
+    font-size: 12px;
+    padding: 5px 8px;
+}
+QPushButton#ToolbarBtn {
+    padding: 7px 10px;
+    font-weight: 600;
 }
 QPushButton#GestureBtn[high_risk="true"]:hover { background: #fff1f2; }
 QPushButton:disabled, QPushButton#GestureBtn:disabled { background: #e2e8f0; color: #94a3b8; }
@@ -56,15 +74,29 @@ QFrame#Card {
     border-radius: 10px; padding: 8px;
 }
 QLabel#SectionTitle { color: #0f172a; font-size: 15px; font-weight: bold; background: transparent; }
+QLabel#SmallSectionTitle { color: #475569; font-size: 12px; font-weight: bold; background: transparent; margin-top: 6px; }
 QLabel#GestureLabel { color: #0f766e; font-size: 20px; font-weight: bold; background: transparent; }
 QTabWidget::pane { border: 1px solid #e2e8f0; background: #ffffff; }
 QTabBar::tab { background: #e2e8f0; color: #334155; padding: 8px 14px; border: 1px solid #cbd5e1; }
 QTabBar::tab:selected { background: #ffffff; color: #0f172a; }
+QScrollArea { border: none; background: transparent; }
 QComboBox, QPlainTextEdit {
     background: #ffffff;
     color: #0f172a;
     border: 1px solid #cbd5e1;
     border-radius: 6px;
+}
+QProgressBar {
+    background: #e2e8f0;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    height: 12px;
+    text-align: center;
+    color: transparent;
+}
+QProgressBar::chunk {
+    background: #0f766e;
+    border-radius: 5px;
 }
 """
 
@@ -97,23 +129,68 @@ class InfoPanel(QFrame):
         lbl.setObjectName("SectionTitle")
         layout.addWidget(lbl)
 
+        self._summary: dict[str, QLabel] = {}
+        for name, value in [
+            ("连接", "未连接"),
+            ("设备侧", "--"),
+            ("CAN", "--"),
+            ("当前动作", "--"),
+            ("最近错误", "--"),
+        ]:
+            self._add_summary_row(layout, name, value)
+
         self._joints: dict[str, QLabel] = {}
+        self._joint_rows: list[QWidget] = []
         for name in self.JOINT_NAMES:
-            row = QHBoxLayout()
+            row_widget = QWidget()
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
             lbl_name = QLabel(name)
-            lbl_name.setStyleSheet("color: #9ca3af;")
+            lbl_name.setStyleSheet("color: #64748b;")
             lbl_val = QLabel("--")
-            lbl_val.setStyleSheet("color: #60a5fa; font-weight: bold;")
+            lbl_val.setStyleSheet("color: #0369a1; font-weight: bold;")
             row.addWidget(lbl_name)
             row.addStretch(1)
             row.addWidget(lbl_val)
-            layout.addLayout(row)
+            layout.addWidget(row_widget)
             self._joints[name] = lbl_val
+            self._joint_rows.append(row_widget)
+
+        self._extra: dict[str, QLabel] = {}
+        self._extra_rows: dict[str, QWidget] = {}
+        for key, label in [("effort", "电流/力矩"), ("temperature", "温度"), ("fault", "故障")]:
+            row_widget = QWidget()
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            lbl_name = QLabel(label)
+            lbl_name.setStyleSheet("color: #64748b;")
+            lbl_val = QLabel("不可用")
+            lbl_val.setStyleSheet("color: #475569; font-weight: bold;")
+            row.addWidget(lbl_name)
+            row.addStretch(1)
+            row.addWidget(lbl_val)
+            layout.addWidget(row_widget)
+            self._extra[key] = lbl_val
+            self._extra_rows[key] = row_widget
 
         self._status = QLabel("状态：就绪")
-        self._status.setStyleSheet("color: #34d399; font-weight: bold; margin-top: 8px;")
+        self._status.setStyleSheet("color: #15803d; font-weight: bold; margin-top: 8px;")
         layout.addWidget(self._status)
         layout.addStretch(1)
+
+    def _add_summary_row(self, layout: QVBoxLayout, name: str, value: str) -> None:
+        row_widget = QWidget()
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        lbl_name = QLabel(name)
+        lbl_name.setStyleSheet("color: #64748b;")
+        lbl_val = QLabel(value)
+        lbl_val.setStyleSheet("color: #0f172a; font-weight: bold;")
+        row.addWidget(lbl_name)
+        row.addStretch(1)
+        row.addWidget(lbl_val)
+        layout.addWidget(row_widget)
+        self._summary[name] = lbl_val
 
     def update_all_joints(self, angles: list[float] | list[str]) -> None:
         for i, name in enumerate(self.JOINT_NAMES):
@@ -121,8 +198,34 @@ class InfoPanel(QFrame):
                 value = angles[i]
                 self._joints[name].setText(value if isinstance(value, str) else f"{value:.0f}")
 
+    def set_display_options(self, show_angles: bool, show_effort: bool, show_temperature: bool, show_fault: bool) -> None:
+        for row in self._joint_rows:
+            row.setVisible(show_angles)
+        self._extra_rows["effort"].setVisible(show_effort)
+        self._extra_rows["temperature"].setVisible(show_temperature)
+        self._extra_rows["fault"].setVisible(show_fault)
+
+    def set_current_action(self, text: str) -> None:
+        self._summary["当前动作"].setText(text)
+
+    def update_state(self, state: O6DeviceState) -> None:
+        self._summary["连接"].setText("已连接" if state.connected else "未连接")
+        self._summary["设备侧"].setText(state.side)
+        self._summary["CAN"].setText(f"{state.interface_name} / {state.interface_type}")
+        self._summary["最近错误"].setText(state.error or "--")
+        self.update_all_joints(state.angles if state.angles is not None else ["--"] * 6)
+        self._extra["effort"].setText(self._format_values(state.current or state.effort or state.torque))
+        self._extra["temperature"].setText(self._format_values(state.temperature, suffix="°C"))
+        self._extra["fault"].setText(state.fault or "不可用")
+
+    @staticmethod
+    def _format_values(values: list[float] | None, suffix: str = "") -> str:
+        if values is None:
+            return "不可用"
+        return ", ".join(f"{float(v):.1f}{suffix}" for v in values)
+
     def set_status(self, text: str, ok: bool = True) -> None:
-        color = "#34d399" if ok else "#f87171"
+        color = "#15803d" if ok else "#dc2626"
         self._status.setStyleSheet(f"color: {color}; font-weight: bold; margin-top: 8px;")
         self._status.setText(f"状态：{text}")
 
@@ -141,32 +244,17 @@ class GestureGrid(QFrame):
 
         self._btns: dict[str, QPushButton] = {}
         grid = QGridLayout()
-        gestures = [
-            ("张开", "open_hand", False),
-            ("半开", "half_open", False),
-            ("轻捏", "pinch_light", False),
-            ("点赞", "thumbs_up", False),
-            ("剪刀", "victory", False),
-            ("指向", "point_index", False),
-            ("OK", "ok_sign", False),
-            ("我爱你", "love_you", False),
-            ("数字三", "number_three", False),
-            ("数字一", "count_one", False),
-            ("数字二", "count_two", False),
-            ("数字五", "count_five", False),
-            ("握拳", "close_hand", True),
-            ("中捏", "pinch_medium", True),
-            ("强力抓", "power_grip", True),
-        ]
-        for idx, (label, key, high_risk) in enumerate(gestures):
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        for idx, (label, key, high_risk) in enumerate(PRESET_ACTIONS):
             btn = QPushButton(label)
             btn.setObjectName("GestureBtn")
             btn.setProperty("high_risk", high_risk)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setMinimumHeight(52)
+            btn.setMinimumHeight(38)
             btn.clicked.connect(lambda _, k=key: self._on_click(k))
             self._btns[key] = btn
-            grid.addWidget(btn, idx // 3, idx % 3)
+            grid.addWidget(btn, idx // 5, idx % 5)
         layout.addLayout(grid)
 
     def _on_click(self, key: str) -> None:
@@ -183,6 +271,89 @@ class GestureGrid(QFrame):
     def _set_buttons_enabled(self, enabled: bool) -> None:
         for btn in self._btns.values():
             btn.setEnabled(enabled)
+
+
+class ActionLibraryPanel(QFrame):
+    def __init__(self, on_action) -> None:
+        super().__init__()
+        self.setObjectName("Card")
+        self._on_action = on_action
+        self._btns: dict[str, QPushButton] = {}
+        layout = QVBoxLayout(self)
+        lbl = QLabel("数据集动作库")
+        lbl.setObjectName("SectionTitle")
+        layout.addWidget(lbl)
+        self._progress_box = QFrame()
+        self._progress_box.setStyleSheet("QFrame { background: transparent; border: none; }")
+        progress_layout = QVBoxLayout(self._progress_box)
+        progress_layout.setContentsMargins(0, 2, 0, 8)
+        self._progress_label = QLabel("未播放")
+        self._progress_label.setStyleSheet("background: transparent; color: #334155; font-weight: 600;")
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setRange(0, 1000)
+        self._progress_bar.setValue(0)
+        self._progress_detail = QLabel("0 / 0 帧")
+        self._progress_detail.setStyleSheet("background: transparent; color: #64748b; font-size: 12px;")
+        progress_layout.addWidget(self._progress_label)
+        progress_layout.addWidget(self._progress_bar)
+        progress_layout.addWidget(self._progress_detail)
+        self._progress_box.setVisible(False)
+        layout.addWidget(self._progress_box)
+        self._body = QVBoxLayout()
+        layout.addLayout(self._body)
+        self._empty = QLabel("动作库未加载")
+        self._empty.setStyleSheet("color: #64748b;")
+        self._body.addWidget(self._empty)
+
+    def set_actions_by_category(self, grouped) -> None:
+        while self._body.count():
+            item = self._body.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._btns.clear()
+        if not grouped:
+            self._empty = QLabel("动作库为空")
+            self._empty.setStyleSheet("color: #64748b;")
+            self._body.addWidget(self._empty)
+            return
+        for category, actions in grouped.items():
+            title = QLabel(category)
+            title.setObjectName("SmallSectionTitle")
+            self._body.addWidget(title)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(6)
+            grid.setVerticalSpacing(6)
+            for idx, action in enumerate(actions):
+                btn = QPushButton(action.label_zh)
+                btn.setObjectName("DatasetActionBtn")
+                btn.setToolTip(f"{action.description}\n{action.frames} 帧 / {action.duration_s:.1f}s")
+                btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                btn.clicked.connect(lambda _, a=action: self._on_action(a))
+                self._btns[action.id] = btn
+                grid.addWidget(btn, idx // 5, idx % 5)
+            self._body.addLayout(grid)
+        self._body.addStretch(1)
+
+    def set_loading(self, loading: bool) -> None:
+        for btn in self._btns.values():
+            btn.setEnabled(not loading)
+
+    def start_progress(self, label: str, total_frames: int) -> None:
+        self._progress_box.setVisible(True)
+        self._progress_label.setText(label)
+        self.update_progress(0, max(total_frames, 0))
+
+    def update_progress(self, sent: int, total: int) -> None:
+        total = max(total, 0)
+        sent = max(0, min(sent, total)) if total else max(0, sent)
+        value = int(sent * 1000 / total) if total else 0
+        percent = int(sent * 100 / total) if total else 0
+        self._progress_bar.setValue(value)
+        self._progress_detail.setText(f"{sent} / {total} 帧  ·  {percent}%")
+
+    def finish_progress(self, message: str) -> None:
+        self._progress_label.setText(message)
 
 
 class _CameraThread(QThread):
@@ -262,6 +433,9 @@ class CameraPanel(QFrame):
         self._mirror = mirror
 
     def _on_shared_frame(self, bgr, detection) -> None:
+        self._on_frame(bgr, detection)
+
+    def _on_frame(self, bgr, detection) -> None:
         frame = cv2.flip(bgr, 1) if self._mirror else bgr
         annotated = annotate_hand_overlay(frame, detection, mirrored=self._mirror)
         rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
@@ -270,24 +444,129 @@ class CameraPanel(QFrame):
         qimage = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888)
         pixmap = QPixmap.fromImage(qimage).scaled(max(self._camera_lbl.width(), 1), max(self._camera_lbl.height(), 1), Qt.AspectRatioMode.KeepAspectRatio)
         self._camera_lbl.setPixmap(pixmap)
+
+        if self._teleop is not None and self._teleop.is_running:
+            teleop_angles = self._teleop.process_detection(detection)
+            if teleop_angles and self._info_panel:
+                self._info_panel.update_all_joints(teleop_angles)
+                self._gesture_lbl.setText("角度：" + " / ".join(f"{int(v):02d}" for v in teleop_angles))
+                self._update_calib_status()
+                return
+
         gesture = detection.gesture if detection else None
         self._gesture_lbl.setText(f"手势：{gesture or '--'}")
 
     def _on_camera_stopped(self) -> None:
+        self._stop_teleop()
         self._gesture_lbl.setText("手势：--")
         self._camera_lbl.setText("<center><span style='color:#6b7280'>摄像头已停止</span></center>")
 
     def _toggle_teleop(self) -> None:
-        self._gesture_lbl.setText("请在完整工程中使用跟随模式")
+        if self._teleop is not None and self._teleop.is_running:
+            self._stop_teleop()
+        else:
+            self._start_teleop()
+
+    def _start_teleop(self) -> None:
+        if self._o6 is None or not getattr(self._o6, "is_connected", False):
+            self._gesture_lbl.setText("O6 未连接")
+            return
+        if self._service is None or not self._service.is_running:
+            self._gesture_lbl.setText("请先启动摄像头")
+            return
+        if self._teleop is not None:
+            self._stop_teleop()
+
+        from app.services.camera_teleop import CameraTeleop
+
+        self._teleop = CameraTeleop(camera_service=self._service, o6_service=self._o6)
+        side = getattr(self._o6, "side", getattr(self._o6, "_side", "right"))
+        self._teleop.set_target_handedness(side)
+        self._teleop.start()
+        self._teleop_btn.setText("停止跟随")
+        self._gesture_lbl.setText("跟随中...")
+        self._update_calib_status()
+
+    def _stop_teleop(self) -> None:
+        if self._teleop is not None:
+            self._teleop.stop()
+            self._teleop = None
+        self._teleop_btn.setText("启动跟随")
+        if self._service and self._service.is_running:
+            self._gesture_lbl.setText("手势：--")
 
     def _on_calib_open(self) -> None:
-        self._gesture_lbl.setText("请在完整工程中使用标定")
+        if self._teleop is None:
+            self._gesture_lbl.setText("请先启动跟随")
+            return
+        self._teleop.start_calibration("open")
+        self._gesture_lbl.setText("标定中：张开...")
 
     def _on_calib_fist(self) -> None:
-        self._gesture_lbl.setText("请在完整工程中使用标定")
+        if self._teleop is None:
+            self._gesture_lbl.setText("请先启动跟随")
+            return
+        self._teleop.start_calibration("fist")
+        self._gesture_lbl.setText("标定中：握拳...")
 
     def _on_calib_thumb(self) -> None:
-        self._gesture_lbl.setText("请在完整工程中使用标定")
+        if self._teleop is None:
+            self._gesture_lbl.setText("请先启动跟随")
+            return
+        self._teleop.start_calibration("thumb_in")
+        self._gesture_lbl.setText("标定中：拇指向掌内...")
+
+    def _update_calib_status(self) -> None:
+        if self._teleop is None:
+            self._calib_status_lbl.setText("未标定")
+            self._calib_status_lbl.setStyleSheet("color: #f87171; font-size: 12px;")
+            return
+        if self._teleop.calibration_ready:
+            self._calib_status_lbl.setText("已标定")
+            self._calib_status_lbl.setStyleSheet("color: #34d399; font-size: 12px;")
+        else:
+            self._calib_status_lbl.setText("标定中：请保持当前手势约 1 秒")
+            self._calib_status_lbl.setStyleSheet("color: #fbbf24; font-size: 12px;")
+
+
+class _RPSTask(QThread):
+    result_ready = Signal(object, object, object)
+    failed = Signal(str)
+
+    def __init__(self, frame_provider) -> None:
+        super().__init__()
+        self._frame_provider = frame_provider
+        self._stop = False
+
+    def run(self) -> None:
+        from app.services.camera_service import GestureDebouncer
+
+        deadline = time.monotonic() + 5.0
+        debouncer = GestureDebouncer(required_frames=3)
+        gesture = None
+        while time.monotonic() < deadline and not self._stop:
+            frame_data = self._frame_provider()
+            if frame_data is None:
+                time.sleep(0.03)
+                continue
+            _, detection = frame_data
+            detected = detection.gesture if detection else None
+            confirmed = debouncer.push(detected)
+            if confirmed in ("Rock", "Paper", "Scissors"):
+                gesture = confirmed
+                break
+            time.sleep(0.03)
+        if self._stop:
+            return
+        if gesture:
+            counter_map = {"Rock": "Paper", "Paper": "Scissors", "Scissors": "Rock"}
+            computer = counter_map[gesture]
+            self.result_ready.emit(gesture, computer, "你输了！")
+            return
+        self.failed.emit("5 秒内未识别到稳定手势，请重试")
+
+    def stop(self) -> None:
+        self._stop = True
 
 
 class RSPanel(QFrame):
@@ -297,6 +576,9 @@ class RSPanel(QFrame):
         self._o6 = o6_service
         self._service = None
         self._mirror = True
+        self._thread: _RPSTask | None = None
+        self._wins = self._losses = self._draws = 0
+        self._latest_frame_detection = None
 
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
@@ -304,7 +586,10 @@ class RSPanel(QFrame):
         title.setObjectName("SectionTitle")
         header.addWidget(title)
         header.addStretch(1)
+        self._score_lbl = QLabel("胜: 0 | 负: 0 | 平: 0")
+        header.addWidget(self._score_lbl, 1)
         self._start_btn = QPushButton("开始猜拳")
+        self._start_btn.clicked.connect(self._toggle_game)
         header.addWidget(self._start_btn)
         layout.addLayout(header)
         self._camera_lbl = QLabel("<center><span style='color:#6b7280'>摄像头画面</span></center>")
@@ -315,12 +600,37 @@ class RSPanel(QFrame):
         self._result_lbl = QLabel("做出手势：石头/布/剪刀")
         self._result_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._result_lbl)
+        self._detected_lbl = QLabel("检测到手势：--")
+        self._detected_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._detected_lbl)
 
     def set_shared_camera(self, service, mirror: bool) -> None:
         self._service = service
         self._mirror = mirror
 
+    def _current_frame_data(self):
+        return self._latest_frame_detection
+
+    def _toggle_game(self) -> None:
+        if self._thread and self._thread.isRunning():
+            self._stop_game()
+        else:
+            self._start_game()
+
+    def _start_game(self) -> bool:
+        if self._service is None or not self._service.is_running:
+            self._result_lbl.setText("请先启动摄像头")
+            return False
+        self._start_btn.setText("停止猜拳")
+        self._start_btn.setEnabled(True)
+        self._thread = _RPSTask(self._current_frame_data)
+        self._thread.result_ready.connect(self._on_result)
+        self._thread.failed.connect(self._on_failed)
+        self._thread.start()
+        return True
+
     def _on_shared_frame(self, bgr, detection) -> None:
+        self._latest_frame_detection = (bgr, detection)
         frame = cv2.flip(bgr, 1) if self._mirror else bgr
         annotated = annotate_hand_overlay(frame, detection, mirrored=self._mirror)
         rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
@@ -329,22 +639,78 @@ class RSPanel(QFrame):
         qimage = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888)
         pixmap = QPixmap.fromImage(qimage).scaled(max(self._camera_lbl.width(), 1), max(self._camera_lbl.height(), 1), Qt.AspectRatioMode.KeepAspectRatio)
         self._camera_lbl.setPixmap(pixmap)
+        gesture = detection.gesture if detection else None
+        self._detected_lbl.setText(f"检测到手势：{gesture or '--'}")
 
     def _on_camera_stopped(self) -> None:
+        self._latest_frame_detection = None
         self._camera_lbl.setText("<center><span style='color:#6b7280'>摄像头已停止</span></center>")
+        self._detected_lbl.setText("检测到手势：--")
+        if self._thread is not None:
+            self._stop_game()
 
     def _stop_game(self) -> bool:
+        thread_stopped = True
+        if self._thread:
+            self._thread.stop()
+            self._thread.quit()
+            thread_stopped = self._thread.wait(2000)
+            if thread_stopped:
+                self._thread = None
+        if not thread_stopped:
+            self._start_btn.setText("等待停止...")
+            self._start_btn.setEnabled(False)
+            return False
+        self._start_btn.setText("开始猜拳")
+        self._start_btn.setEnabled(True)
+        self._detected_lbl.setText("检测到手势：--")
+        self._result_lbl.setText("做出手势：石头/布/剪刀")
         return True
+
+    def _on_result(self, player, computer, outcome) -> None:
+        self._thread = None
+        counter_preset = {
+            "Rock": "rps_paper",
+            "Paper": "rps_scissors",
+            "Scissors": "rps_rock",
+        }.get(player)
+        if self._o6 is not None and counter_preset is not None:
+            self._o6.execute_preset(counter_preset)
+
+        if outcome == "你赢了！":
+            self._wins += 1
+        elif outcome == "你输了！":
+            self._losses += 1
+        else:
+            self._draws += 1
+
+        self._score_lbl.setText(f"胜: {self._wins} | 负: {self._losses} | 平: {self._draws}")
+        self._result_lbl.setText(f"你出：{player} | O6 出：{computer} -> {outcome}")
+        self._detected_lbl.setText(f"检测到手势：{player}")
+        self._start_btn.setText("开始猜拳")
+        self._start_btn.setEnabled(True)
+
+    def _on_failed(self, message: str) -> None:
+        self._thread = None
+        self._start_btn.setText("开始猜拳")
+        self._start_btn.setEnabled(True)
+        self._result_lbl.setText(message)
+        self._detected_lbl.setText("检测到手势：--")
 
 
 class _ActionTask(QThread):
     finished = Signal(str)
+    progress = Signal(int, int)
 
-    def __init__(self, fn) -> None:
+    def __init__(self, fn, accepts_progress: bool = False) -> None:
         super().__init__()
         self._fn = fn
+        self._accepts_progress = accepts_progress
 
     def run(self) -> None:
+        if self._accepts_progress:
+            self.finished.emit(self._fn(self.progress.emit))
+            return
         self.finished.emit(self._fn())
 
 
@@ -377,18 +743,24 @@ class OpenClawHelpDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(DEFAULT_WINDOW_TITLE)
-        self.resize(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        self._config = load_app_config(RUNTIME_CONFIG_PATH)
+        self.setWindowTitle(self._config.ui.window_title or DEFAULT_WINDOW_TITLE)
+        self.resize(self._config.ui.window_width or DEFAULT_WINDOW_WIDTH, self._config.ui.window_height or DEFAULT_WINDOW_HEIGHT)
         self.setStyleSheet(APP_STYLE)
         self._action_task: _ActionTask | None = None
+        self._stop_event = threading.Event()
         self._o6_service = None
         self._camera_service = None
         self._camera_thread: _CameraThread | None = None
         self._camera_index = 0
         self._mirror = True
+        self._safety_config = self._build_safety_config()
+        self._trajectory_player = TrajectoryPlayer(self._safety_config)
+        self._action_library_service = ActionLibraryService(self._action_manifest_path())
+        self._trajectory_actions = []
         self._overview_timer = QTimer(self)
-        self._overview_timer.setInterval(300)
-        self._overview_timer.timeout.connect(self._refresh_joint_overview)
+        self._overview_timer.setInterval(1000)
+        self._overview_timer.timeout.connect(self._refresh_device_overview)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -398,13 +770,52 @@ class MainWindow(QMainWindow):
 
         left = QVBoxLayout()
         right = QVBoxLayout()
-        content.addLayout(left, 2)
-        content.addLayout(right, 3)
+        content.addLayout(left, 3)
+        content.addLayout(right, 5)
+
+        toolbar = QFrame()
+        toolbar.setObjectName("Card")
+        toolbar_layout = QHBoxLayout(toolbar)
+        self._connect_btn = QPushButton("连接")
+        self._connect_btn.setObjectName("ToolbarBtn")
+        self._connect_btn.clicked.connect(self._connect_o6)
+        self._settings_btn = QPushButton("设置")
+        self._settings_btn.setObjectName("ToolbarBtn")
+        self._settings_btn.clicked.connect(self._show_settings)
+        self._macro_btn = QPushButton("宏")
+        self._macro_btn.setObjectName("ToolbarBtn")
+        self._macro_btn.clicked.connect(self._show_macro_dialog)
+        self._open_btn = QPushButton("张开")
+        self._open_btn.setObjectName("ToolbarBtn")
+        self._open_btn.clicked.connect(lambda: self._on_gesture("open_hand"))
+        self._stop_btn = QPushButton("停止")
+        self._stop_btn.setObjectName("ToolbarBtn")
+        self._stop_btn.clicked.connect(self._request_stop)
+        for btn in (self._connect_btn, self._settings_btn, self._macro_btn, self._open_btn, self._stop_btn):
+            toolbar_layout.addWidget(btn)
+        toolbar_layout.addStretch(1)
+        left.addWidget(toolbar)
 
         self._info_panel = InfoPanel()
+        self._info_panel.set_display_options(
+            self._config.ui.show_angles,
+            self._config.ui.show_effort,
+            self._config.ui.show_temperature,
+            self._config.ui.show_fault,
+        )
         self._gesture_grid = GestureGrid(self._on_gesture)
-        left.addWidget(self._gesture_grid, 3)
-        left.addWidget(self._info_panel, 1)
+        self._action_library_panel = ActionLibraryPanel(self._on_trajectory_action)
+        left.addWidget(self._info_panel)
+
+        action_scroll = QScrollArea()
+        action_scroll.setWidgetResizable(True)
+        action_content = QWidget()
+        action_layout = QVBoxLayout(action_content)
+        action_layout.addWidget(self._gesture_grid)
+        action_layout.addWidget(self._action_library_panel)
+        action_layout.addStretch(1)
+        action_scroll.setWidget(action_content)
+        left.addWidget(action_scroll, 1)
 
         camera_bar = QFrame()
         camera_bar.setObjectName("Card")
@@ -438,34 +849,126 @@ class MainWindow(QMainWindow):
 
         self._camera_panel.set_shared_camera(self._camera_service, self._mirror)
         self._rps_panel.set_shared_camera(self._camera_service, self._mirror)
+        self._load_action_library()
         self._init_o6()
 
-    def _init_o6(self) -> None:
-        o6_cfg: dict = {}
-        if RUNTIME_CONFIG_PATH.exists():
-            try:
-                with open(RUNTIME_CONFIG_PATH, encoding="utf-8") as f:
-                    cfg = json.load(f)
-                o6_cfg = cfg.get("o6", {})
-            except (OSError, json.JSONDecodeError) as exc:
-                self._info_panel.set_status(f"O6 配置读取失败（{exc}）", ok=False)
-                return
+    def _build_safety_config(self) -> SafetyConfig:
+        return SafetyConfig(
+            speed_protection_enabled=self._config.safety.speed_protection_enabled,
+            max_step_per_frame=self._config.safety.max_step_per_frame,
+            min_frame_dt_s=self._config.safety.min_frame_dt_s,
+            overshoot_protection_enabled=self._config.safety.overshoot_protection_enabled,
+            overshoot_tolerance=self._config.safety.overshoot_tolerance,
+            current_protection_enabled=self._config.safety.current_protection_enabled,
+            max_effort_or_current=self._config.safety.max_effort_or_current,
+            stop_on_read_error=self._config.safety.stop_on_read_error,
+            qpos_max=self._config.action_library.qpos_max,
+            qpos_mapping=self._config.action_library.qpos_mapping,
+            thumb_abd_mode=self._config.action_library.thumb_abd_mode,
+        )
 
+    def _action_manifest_path(self) -> Path:
+        path = Path(self._config.action_library.path)
+        return path if path.is_absolute() else Path(__file__).resolve().parents[2] / path
+
+    def _load_action_library(self) -> None:
+        try:
+            self._action_library_service = ActionLibraryService(self._action_manifest_path())
+            self._trajectory_actions = self._action_library_service.load()
+            self._action_library_service.validate_files()
+            self._action_library_panel.set_actions_by_category(self._action_library_service.by_category())
+        except Exception as exc:
+            self._trajectory_actions = []
+            self._action_library_panel.set_actions_by_category({})
+            self._info_panel.set_status(f"动作库加载失败（{exc}）", ok=False)
+
+    def _init_o6(self) -> None:
         try:
             service = O6Service(
-                side=o6_cfg.get("side", "right"),
-                interface_name=o6_cfg.get("interface_name", "PCAN_USBBUS1"),
-                interface_type=o6_cfg.get("interface_type", "pcan"),
+                side=self._config.o6.side,
+                interface_name=self._config.o6.interface_name,
+                interface_type=self._config.o6.interface_type,
+                default_speed=self._config.o6.default_speed,
+                default_acceleration=self._config.o6.default_acceleration,
+                default_torque=self._config.o6.default_torque,
+                speed_protection_enabled=self._config.safety.speed_protection_enabled,
+                max_sdk_step_per_command=max(1.0, self._config.safety.max_step_per_frame * 100.0 / max(self._config.action_library.qpos_max, 1e-6)),
+                command_interval_s=self._config.safety.min_frame_dt_s,
             )
+            self._o6_service = service
             if service.connect():
-                self._o6_service = service
                 self._info_panel.set_status("O6 已连接", ok=True)
+                self._connect_btn.setText("重连")
                 self._overview_timer.start()
-                self._refresh_joint_overview()
+                self._refresh_device_overview()
             else:
-                self._info_panel.set_status("O6 未连接", ok=False)
+                self._info_panel.set_status(f"O6 未连接（{service.connection_error or '等待上电'}）", ok=False)
+                self._overview_timer.start()
+                self._refresh_device_overview()
+            self._camera_panel._o6 = service
+            self._rps_panel._o6 = service
         except Exception as exc:
             self._info_panel.set_status(f"O6 初始化失败（{exc}）", ok=False)
+
+    def _connect_o6(self) -> None:
+        if self._o6_service is not None:
+            self._o6_service.disconnect()
+        self._o6_service = None
+        self._init_o6()
+
+    def _show_settings(self) -> None:
+        dialog = SettingsDialog(self, self._config, import_callback=self._import_trajectory_from_settings, refresh_callback=self._refresh_action_library_from_settings)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        old_o6 = self._config.o6
+        self._config = dialog.result_config()
+        save_app_config(RUNTIME_CONFIG_PATH, self._config)
+        self._safety_config = self._build_safety_config()
+        self._trajectory_player = TrajectoryPlayer(self._safety_config)
+        self._info_panel.set_display_options(
+            self._config.ui.show_angles,
+            self._config.ui.show_effort,
+            self._config.ui.show_temperature,
+            self._config.ui.show_fault,
+        )
+        self._load_action_library()
+        if self._config.o6 != old_o6:
+            self._connect_o6()
+        self._info_panel.set_status("设置已保存", ok=True)
+
+    def _refresh_action_library_from_settings(self) -> None:
+        self._load_action_library()
+        QMessageBox.information(self, "动作库", f"已刷新动作库，共 {len(self._trajectory_actions)} 条轨迹。")
+
+    def _import_trajectory_from_settings(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入轨迹 CSV", str(Path.home()), "CSV 文件 (*.csv)")
+        if not path:
+            return
+        label, ok = QInputDialog.getText(self, "导入轨迹", "动作中文名：", text=Path(path).stem)
+        if not ok:
+            return
+        units, ok = QInputDialog.getItem(self, "轨迹单位", "选择轨迹单位：", ["dataset_qpos", "sdk_percent"], 0, False)
+        if not ok:
+            return
+        try:
+            action = import_trajectory_csv(Path(path), self._action_manifest_path(), label, units=units)
+            self._load_action_library()
+            QMessageBox.information(self, "导入轨迹", f"已导入：{action['label_zh']}")
+        except Exception as exc:
+            QMessageBox.warning(self, "导入轨迹", f"导入失败：{exc}")
+
+    def _show_macro_dialog(self) -> None:
+        MacroDialog(self, PRESET_ACTIONS, self._trajectory_actions, self._execute_macro).exec()
+
+    def _request_stop(self) -> None:
+        self._stop_event.set()
+        self._info_panel.set_current_action("停止请求")
+        self._info_panel.set_status("已请求停止当前轨迹/宏", ok=False)
+
+    def _set_action_controls_enabled(self, enabled: bool) -> None:
+        self._gesture_grid._set_buttons_enabled(enabled)
+        self._action_library_panel.set_loading(not enabled)
+        self._macro_btn.setEnabled(enabled)
 
     def _populate_shared_cameras(self) -> None:
         devices = _probe_cameras()
@@ -480,9 +983,14 @@ class MainWindow(QMainWindow):
 
     def _on_shared_camera_changed(self, index: int) -> None:
         self._camera_index = int(self._camera_combo.currentData() or 0)
+        if self._camera_service is not None and self._camera_service.is_running:
+            self._stop_shared_camera()
+            self._start_shared_camera()
 
     def _on_shared_mirror_changed(self, state: int) -> None:
         self._mirror = bool(state)
+        if self._camera_thread is not None:
+            self._camera_thread._mirrored = self._mirror
         self._camera_panel.set_shared_camera(self._camera_service, self._mirror)
         self._rps_panel.set_shared_camera(self._camera_service, self._mirror)
 
@@ -504,27 +1012,43 @@ class MainWindow(QMainWindow):
         self._camera_thread.start()
         self._camera_toggle_btn.setText("停止摄像头")
         self._camera_combo.setEnabled(False)
-        self._camera_status_lbl.setText("状态：摄像头运行中")
+        detector_error = getattr(self._camera_service, "last_error", None)
+        if detector_error:
+            self._camera_status_lbl.setText(f"状态：摄像头运行中（识别异常：{detector_error}）")
+        else:
+            self._camera_status_lbl.setText("状态：摄像头运行中")
+        self._camera_panel.set_shared_camera(self._camera_service, self._mirror)
+        self._rps_panel.set_shared_camera(self._camera_service, self._mirror)
         return True
 
     def _stop_shared_camera(self) -> bool:
         if self._camera_service is not None:
             self._camera_service.stop()
+        thread_stopped = True
         if self._camera_thread is not None:
             self._camera_thread.stop()
             self._camera_thread.quit()
-            self._camera_thread.wait(2000)
-            self._camera_thread = None
+            thread_stopped = self._camera_thread.wait(2000)
+            if thread_stopped:
+                self._camera_thread = None
+        if not thread_stopped:
+            self._camera_status_lbl.setText("状态：等待摄像头停止...")
+            return False
         self._camera_toggle_btn.setText("启动摄像头")
         self._camera_combo.setEnabled(True)
         self._camera_status_lbl.setText("状态：摄像头未启动")
+        self._camera_panel.set_shared_camera(None, self._mirror)
+        self._rps_panel.set_shared_camera(None, self._mirror)
         self._camera_panel._on_camera_stopped()
         self._rps_panel._on_camera_stopped()
         return True
 
     def _on_shared_frame(self, frame, detection) -> None:
+        current = self._camera_tabs.currentWidget()
+        if current is self._rps_panel:
+            self._rps_panel._on_shared_frame(frame, detection)
+            return
         self._camera_panel._on_shared_frame(frame, detection)
-        self._rps_panel._on_shared_frame(frame, detection)
 
     @staticmethod
     def _prompt_version_dir() -> Path:
@@ -559,26 +1083,100 @@ class MainWindow(QMainWindow):
             return
         OpenClawHelpDialog(self, text).exec()
 
-    def _refresh_joint_overview(self) -> None:
+    def _refresh_device_overview(self) -> None:
         if self._o6_service is None:
             self._info_panel.update_all_joints(["--"] * 6)
             return
-        angles = self._o6_service.get_angles()
-        self._info_panel.update_all_joints(angles if angles is not None else ["--"] * 6)
+        state = self._o6_service.get_device_state(blocking=False)
+        self._info_panel.update_state(state)
+
+    def _preset_label(self, preset_key: str) -> str:
+        for label, key, _ in PRESET_ACTIONS:
+            if key == preset_key:
+                return label
+        return preset_key
 
     def _on_gesture(self, preset_key: str) -> None:
+        if self._action_task is not None:
+            return
+        self._stop_event.clear()
         self.setCursor(Qt.CursorShape.WaitCursor)
-        self._info_panel.set_status(f"执行 {preset_key}...", ok=True)
+        label = self._preset_label(preset_key)
+        self._info_panel.set_current_action(label)
+        self._info_panel.set_status(f"执行 {label}...", ok=True)
 
         def do_it() -> str:
-            if self._o6_service is None:
+            if self._o6_service is None or not self._o6_service.is_connected:
                 return "O6 未连接，无法执行动作"
             try:
                 ok = self._o6_service.execute_preset(preset_key)
-                return f"{preset_key} 执行完成" if ok else f"{preset_key} 发送失败"
+                return f"{label} 执行完成" if ok else f"{label} 发送失败"
             except Exception as exc:
-                return f"{preset_key} 错误：{exc}"
+                return f"{label} 错误：{exc}"
 
+        self._set_action_controls_enabled(False)
+        self._action_task = _ActionTask(do_it)
+        self._action_task.finished.connect(self._on_action_done)
+        self._action_task.start()
+
+    def _on_trajectory_action(self, action) -> None:
+        if self._action_task is not None:
+            return
+        self._stop_event.clear()
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        self._info_panel.set_current_action(action.label_zh)
+        self._info_panel.set_status(f"播放 {action.label_zh}...", ok=True)
+        self._action_library_panel.start_progress(action.label_zh, action.frames)
+
+        def do_it(progress_callback) -> str:
+            if self._o6_service is None or not self._o6_service.is_connected:
+                return "O6 未连接，无法播放轨迹"
+            result = self._trajectory_player.play(
+                action,
+                self._o6_service,
+                stop_event=self._stop_event,
+                progress_callback=progress_callback,
+            )
+            return result.message
+
+        self._set_action_controls_enabled(False)
+        self._action_task = _ActionTask(do_it, accepts_progress=True)
+        self._action_task.progress.connect(self._action_library_panel.update_progress)
+        self._action_task.finished.connect(self._on_action_done)
+        self._action_task.start()
+
+    def _execute_macro(self, macro: MacroService) -> None:
+        if self._action_task is not None:
+            QMessageBox.information(self, "宏功能", "当前已有动作在执行。")
+            return
+        self._stop_event.clear()
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        self._info_panel.set_current_action("宏执行")
+        self._info_panel.set_status("宏执行中...", ok=True)
+
+        def do_it() -> str:
+            if self._o6_service is None or not self._o6_service.is_connected:
+                return "O6 未连接，无法执行宏"
+
+            def run_preset(step):
+                if self._stop_event.is_set():
+                    return False, "宏执行已停止"
+                ok = self._o6_service.execute_preset(step.action_id)
+                return ok, f"{step.label} 发送失败" if not ok else f"{step.label} 完成"
+
+            def run_trajectory(step):
+                if self._stop_event.is_set():
+                    return False, "宏执行已停止"
+                action = self._action_library_service.get(step.action_id)
+                if action is None:
+                    return False, f"宏动作缺失：{step.label}"
+                result = self._trajectory_player.play(action, self._o6_service, stop_event=self._stop_event)
+                return result.ok, result.message
+
+            ok, message = macro.execute(run_preset, run_trajectory, stop_event=self._stop_event)
+            return message if ok else f"宏失败：{message}"
+
+        self._set_action_controls_enabled(False)
         self._action_task = _ActionTask(do_it)
         self._action_task.finished.connect(self._on_action_done)
         self._action_task.start()
@@ -586,8 +1184,12 @@ class MainWindow(QMainWindow):
     def _on_action_done(self, result: str) -> None:
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._gesture_grid.set_loading(False)
+        self._action_library_panel.set_loading(False)
+        self._action_library_panel.finish_progress(result)
+        self._macro_btn.setEnabled(True)
+        self._info_panel.set_current_action("--")
         self._info_panel.set_status(result, ok=("失败" not in result and "错误" not in result))
-        self._refresh_joint_overview()
+        self._refresh_device_overview()
         self._action_task = None
 
     def closeEvent(self, event) -> None:
