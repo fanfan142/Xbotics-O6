@@ -56,8 +56,10 @@ def main() -> None:
     relocate_prompt_version()
     write_user_guide()
     archive_path = archive_dist()
-    print(f"Build ready: {APP_DIR}")
-    print(f"Archive ready: {archive_path}")
+    safe_app_dir = str(APP_DIR).encode("ascii", "backslashreplace").decode("ascii")
+    safe_archive_path = str(archive_path).encode("ascii", "backslashreplace").decode("ascii")
+    print(f"Build ready: {safe_app_dir}")
+    print(f"Archive ready: {safe_archive_path}")
 
 
 if __name__ == "__main__":
