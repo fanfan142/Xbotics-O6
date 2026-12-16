@@ -38,3 +38,12 @@ def test_check_overshoot_rejects_large_error():
     config = SafetyConfig(overshoot_tolerance=0.01)
     with pytest.raises(SafetyError):
         check_overshoot(np.asarray([0, 0, 0, 0, 0, 0], dtype=np.float32), [0, 0, 0, 0, 0, 0], "dataset_qpos", config)
+
+
+def test_validate_trajectory_uses_configured_qpos_max():
+    from app.services.safety import validate_trajectory
+
+    arr = np.asarray([[0.0, 0.0, 1.8, 0.0, 0.0, 0.0]], dtype=np.float32)
+    assert validate_trajectory(arr, "dataset_qpos", qpos_max=2.0).shape == (1, 6)
+    with pytest.raises(SafetyError):
+        validate_trajectory(arr, "dataset_qpos")

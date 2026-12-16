@@ -23,6 +23,9 @@ Xbotics-O6/
 │   └── action_library/     # O6 数据集动作库 manifest 与 CSV 轨迹
 ├── tools/                  # 数据集扫描、轨迹提取、O6 状态探测脚本
 ├── prompt_version/         # OpenClaw 离线控制包模板
+├── tests/                  # 单元测试（pytest）
+├── docs/                   # 设计计划与阶段进度记录
+├── .github/workflows/      # Tag 触发的 Windows 打包发布流程
 ├── build_dist.py           # 一键打包脚本
 ├── xbotics2.spec           # PyInstaller 配置
 ├── main.py                 # 程序入口
@@ -91,7 +94,7 @@ python -c "import sys, pathlib; p=pathlib.Path('prompt_version/vendor').resolve(
 
 ### 5) 配置运行参数
 
-编辑 `runtime/config.json`，Windows + PCAN 常见配置如下：
+编辑 `runtime/config.json`（源码模式）或 `dist/Xbotics_O6控制台/_internal/runtime/config.json`（打包模式）。Windows + PCAN 常见配置节选如下，未列出的字段会沿用默认值：
 
 ```json
 {
@@ -159,13 +162,14 @@ python tools/inspect_o6_snapshot.py --out-dir "../artifacts"
 - `o6_openclaw_config.template.json`
 - `vendor/linkerbot/`
 
-仓库默认不包含 `tools/o6_bridge.exe`。如需完全离线运行，可在发布阶段额外放入该可执行文件。
+仓库默认不包含 `prompt_version/tools/o6_bridge.exe`。如需完全离线运行，可在发布阶段额外放入该可执行文件（分发包的 `prompt_version/tools/` 下）。
 
 ## 测试
 
-只运行本项目测试，避免从资料仓库外层误收集其他 SDK/第三方测试：
+只运行本项目测试，避免从资料仓库外层误收集其他 SDK/第三方测试（`pytest` 为开发依赖，未列入 `requirements.txt`，需单独安装）：
 
 ```powershell
+pip install pytest
 python -m pytest -q tests
 ```
 
@@ -189,6 +193,8 @@ python build_dist.py
 - `dist/Xbotics_O6控制台.zip`
 
 其中包含主程序、运行依赖、`runtime/`、`assets/`、`prompt_version/` 以及 `README.txt`。
+
+说明：PyInstaller onedir 布局下，`runtime/` 与 `assets/` 位于 `dist/Xbotics_O6控制台/_internal/`，`prompt_version/` 会同时放在分发包根目录（供 OpenClaw 直接引用）与 `_internal/`（供程序兜底读取）；应用内保存设置会写回 `_internal/runtime/config.json`。
 
 发布建议：源码提交到 Git 仓库，`dist/` 和 `build/` 保持忽略；zip/exe 作为 GitHub Release 附件上传，不直接提交到仓库。
 

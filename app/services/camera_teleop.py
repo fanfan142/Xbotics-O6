@@ -88,7 +88,7 @@ def _clamp(x, a, b):
 def map_by_calibration(value, v0, v1) -> int:
     denom = v1 - v0
     if abs(denom) < 1e-8:
-        return 128
+        return 50
     t = (value - v0) / denom
     t = _clamp(t, 0.0, 1.0)
     return int(t * 100)
@@ -197,8 +197,11 @@ class CameraTeleop:
     def _save_calibration(self) -> None:
         try:
             import json
+            payload = dict(self._calibration)
+            # 显式记录已标定模式，避免只标定一种姿态时把默认值误判为已标定
+            payload["calibrated_modes"] = sorted(self._calibrated_modes)
             with open(self._calib_file, "w", encoding="utf-8") as f:
-                json.dump(self._calibration, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
@@ -209,15 +212,28 @@ class CameraTeleop:
             import json
             with open(self._calib_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                return
             for k in self._calibration:
-                if k in data and data[k] is not None:
-                    self._calibration[k] = data[k]
-            if all(k in data for k in ("open_angles", "open_thumb_swing")):
-                self._calibrated_modes.add("open")
-            if "fist_angles" in data:
-                self._calibrated_modes.add("fist")
-            if "thumb_in_swing" in data:
-                self._calibrated_modes.add("thumb_in")
+                if k not in data or data[k] is None:
+                    continue
+                value = data[k]
+                if k.endswith("_angles"):
+                    if isinstance(value, (list, tuple)) and len(value) == 5:
+                        self._calibration[k] = [float(v) for v in value]
+                else:
+                    self._calibration[k] = float(value)
+            modes = data.get("calibrated_modes")
+            if isinstance(modes, list):
+                self._calibrated_modes.update(m for m in modes if m in {"open", "fist", "thumb_in"})
+            else:
+                # 兼容旧标定文件：仅根据显式标定键推断（旧版本会写入全部默认键，可能偏乐观）
+                if all(k in data for k in ("open_angles", "open_thumb_swing")):
+                    self._calibrated_modes.add("open")
+                if "fist_angles" in data:
+                    self._calibrated_modes.add("fist")
+                if "thumb_in_swing" in data:
+                    self._calibrated_modes.add("thumb_in")
         except Exception:
             pass
 

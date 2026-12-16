@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.models.action_library import JOINT_ORDER
+from app.services.safety import validate_trajectory
 from app.services.trajectory_player import load_csv_trajectory
 
 
@@ -25,11 +26,18 @@ def import_trajectory_csv(
     trajectory = load_csv_trajectory(source_csv, units=units)
     if trajectory.joint_order != JOINT_ORDER:
         raise ValueError(f"关节顺序不匹配：{trajectory.joint_order}")
+    validate_trajectory(trajectory.points, units)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     actions = manifest.setdefault("actions", [])
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    action_id = f"imported_{timestamp}_{_slugify(source_csv.stem)}"
+    base_id = f"imported_{timestamp}_{_slugify(source_csv.stem)}"
+    existing_ids = {str(item.get("id")) for item in actions if isinstance(item, dict)}
+    action_id = base_id
+    suffix = 2
+    while action_id in existing_ids:
+        action_id = f"{base_id}_{suffix}"
+        suffix += 1
     target_dir = manifest_path.parent / "trajectories" / "imported"
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / f"{action_id}.csv"

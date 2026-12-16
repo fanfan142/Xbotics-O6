@@ -6,6 +6,7 @@ from PyInstaller.utils.hooks import collect_submodules
 
 project_root = Path(SPEC).resolve().parent
 prompt_version_dir = project_root / "prompt_version"
+vendor_dir = prompt_version_dir / "vendor"
 mediapipe_dir = Path(mediapipe.__file__).resolve().parent
 
 
@@ -36,16 +37,8 @@ hiddenimports = [
     *collect_submodules("linkerbot.comm"),
     *collect_submodules("linkerbot.hand.o6"),
     *collect_submodules("linkerbot.hand.l6"),
-    *collect_submodules("linkerbot.hand.l20lite"),
-    *collect_submodules("linkerbot.hand.l25"),
-    *collect_submodules("linkerbot.arm.a7"),
-    *collect_submodules("linkerbot.arm.a7_lite"),
-    *collect_submodules("linkerbot.arm.common"),
     "linkerbot.exceptions",
-    "linkerbot.motion_timer",
-    "linkerbot.queue",
-    "linkerbot.relay",
-    "serial",
+    *collect_submodules("linkerbot.queue"),
 ]
 
 excludes = ["PyQt5", "PyQt6", "PySide2"]
@@ -54,7 +47,7 @@ block_cipher = None
 
 a = Analysis(
     ['main.py'],
-    pathex=[str(project_root)],
+    pathex=[str(project_root), str(vendor_dir)],
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,

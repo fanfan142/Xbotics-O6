@@ -29,7 +29,7 @@ class SafetyError(ValueError):
     pass
 
 
-def validate_trajectory(points: np.ndarray, units: str) -> np.ndarray:
+def validate_trajectory(points: np.ndarray, units: str, qpos_max: float = QPOS_MAX_DEFAULT) -> np.ndarray:
     arr = np.asarray(points, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] != JOINT_COUNT:
         raise SafetyError(f"轨迹必须是 N x 6，当前 shape={arr.shape}")
@@ -38,8 +38,11 @@ def validate_trajectory(points: np.ndarray, units: str) -> np.ndarray:
     if not np.isfinite(arr).all():
         raise SafetyError("轨迹包含 NaN 或 inf")
     if units == "dataset_qpos":
-        if float(np.min(arr)) < -1e-6 or float(np.max(arr)) > 1.5701:
-            raise SafetyError(f"dataset_qpos 超出预期范围 [0, 1.57]：min={float(np.min(arr)):.4f}, max={float(np.max(arr)):.4f}")
+        upper = float(qpos_max) + 1e-4
+        if upper <= 0:
+            raise SafetyError("qpos_max 必须为正数")
+        if float(np.min(arr)) < -1e-6 or float(np.max(arr)) > upper:
+            raise SafetyError(f"dataset_qpos 超出预期范围 [0, {float(qpos_max):.4f}]：min={float(np.min(arr)):.4f}, max={float(np.max(arr)):.4f}")
     elif units in {"preset_percent", "sdk_percent"}:
         if float(np.min(arr)) < -1e-6 or float(np.max(arr)) > 100.0001:
             raise SafetyError(f"SDK 百分比角度超出 [0, 100]：min={float(np.min(arr)):.4f}, max={float(np.max(arr)):.4f}")
@@ -122,7 +125,7 @@ def sdk_to_qpos(sdk_angles: np.ndarray, qpos_max: float = QPOS_MAX_DEFAULT, mapp
 
 
 def to_sdk_trajectory(points: np.ndarray, units: str, config: SafetyConfig) -> np.ndarray:
-    arr = validate_trajectory(points, units)
+    arr = validate_trajectory(points, units, qpos_max=config.qpos_max)
     if units == "dataset_qpos":
         if config.speed_protection_enabled and max_abs_step(arr) > config.max_step_per_frame + 1e-6:
             arr = limit_step_sequence(arr, config.max_step_per_frame)

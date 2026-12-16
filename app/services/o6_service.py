@@ -214,6 +214,7 @@ class O6Service:
                 self._hand = None
             self._connected = False
             self._motion_defaults_applied = False
+            self._last_commanded_angles = None
 
     def set_angles(self, angles: list[float], *, protected: bool = True) -> bool:
         if not self._connected or self._hand is None:
@@ -227,13 +228,16 @@ class O6Service:
                     self._last_commanded_angles = list(target)
                     if len(targets) > 1:
                         time.sleep(self._command_interval_s)
+            self._error = None
             return True
-        except Exception:
+        except Exception as exc:
             with self._lock:
                 hand = self._hand
                 self._hand = None
                 self._connected = False
                 self._motion_defaults_applied = False
+                self._last_commanded_angles = None
+                self._error = str(exc)
                 if hand is not None:
                     try:
                         self._stop_polling(hand)
@@ -256,13 +260,17 @@ class O6Service:
             return None
         try:
             with self._lock:
-                return self._read_angles(self._hand)
-        except Exception:
+                angles = self._read_angles(self._hand)
+            self._error = None
+            return angles
+        except Exception as exc:
             with self._lock:
                 hand = self._hand
                 self._hand = None
                 self._connected = False
                 self._motion_defaults_applied = False
+                self._last_commanded_angles = None
+                self._error = str(exc)
                 if hand is not None:
                     try:
                         self._stop_polling(hand)

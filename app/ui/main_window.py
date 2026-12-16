@@ -27,7 +27,7 @@ from app.services.action_importer import import_trajectory_csv
 from app.services.action_library_service import ActionLibraryService
 from app.services.camera_service import annotate_hand_overlay
 from app.services.macro_service import MacroService
-from app.services.o6_service import O6Service, O6DeviceState, PRESET_ACTIONS
+from app.services.o6_service import O6Service, O6DeviceState, PRESET_ACTIONS, JOINT_NAMES as O6_JOINT_NAMES
 from app.services.safety import SafetyConfig
 from app.services.trajectory_player import TrajectoryPlayer
 from app.ui.widgets.macro_dialog import MacroDialog
@@ -119,7 +119,7 @@ def _probe_cameras() -> list[dict]:
 
 
 class InfoPanel(QFrame):
-    JOINT_NAMES = ["拇指弯曲", "拇指侧摆", "食指", "中指", "无名指", "小指"]
+    JOINT_NAMES = O6_JOINT_NAMES
 
     def __init__(self) -> None:
         super().__init__()
@@ -668,7 +668,10 @@ class RSPanel(QFrame):
         return True
 
     def _on_result(self, player, computer, outcome) -> None:
+        thread = self._thread
         self._thread = None
+        if thread is not None:
+            thread.wait(1000)
         counter_preset = {
             "Rock": "rps_paper",
             "Paper": "rps_scissors",
@@ -691,7 +694,10 @@ class RSPanel(QFrame):
         self._start_btn.setEnabled(True)
 
     def _on_failed(self, message: str) -> None:
+        thread = self._thread
         self._thread = None
+        if thread is not None:
+            thread.wait(1000)
         self._start_btn.setText("开始猜拳")
         self._start_btn.setEnabled(True)
         self._result_lbl.setText(message)
@@ -699,7 +705,8 @@ class RSPanel(QFrame):
 
 
 class _ActionTask(QThread):
-    finished = Signal(str)
+    # 不覆盖 QThread.finished 内建信号，避免干扰 Qt 自身的线程结束处理
+    done = Signal(str)
     progress = Signal(int, int)
 
     def __init__(self, fn, accepts_progress: bool = False) -> None:
@@ -708,10 +715,14 @@ class _ActionTask(QThread):
         self._accepts_progress = accepts_progress
 
     def run(self) -> None:
-        if self._accepts_progress:
-            self.finished.emit(self._fn(self.progress.emit))
-            return
-        self.finished.emit(self._fn())
+        try:
+            if self._accepts_progress:
+                result = self._fn(self.progress.emit)
+            else:
+                result = self._fn()
+        except Exception as exc:
+            result = f"执行失败：{exc}"
+        self.done.emit(result)
 
 
 class OpenClawHelpDialog(QDialog):
@@ -921,6 +932,8 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         old_o6 = self._config.o6
+        old_safety = self._config.safety
+        old_qpos_max = self._config.action_library.qpos_max
         self._config = dialog.result_config()
         save_app_config(RUNTIME_CONFIG_PATH, self._config)
         self._safety_config = self._build_safety_config()
@@ -932,7 +945,15 @@ class MainWindow(QMainWindow):
             self._config.ui.show_fault,
         )
         self._load_action_library()
-        if self._config.o6 != old_o6:
+        # O6Service 的速度保护/步长/帧间隔在构造时固化，相关设置变化后需要重建连接才能生效
+        needs_o6_rebuild = (
+            self._config.o6 != old_o6
+            or self._config.safety.speed_protection_enabled != old_safety.speed_protection_enabled
+            or self._config.safety.max_step_per_frame != old_safety.max_step_per_frame
+            or self._config.safety.min_frame_dt_s != old_safety.min_frame_dt_s
+            or self._config.action_library.qpos_max != old_qpos_max
+        )
+        if needs_o6_rebuild:
             self._connect_o6()
         self._info_panel.set_status("设置已保存", ok=True)
 
@@ -1116,7 +1137,7 @@ class MainWindow(QMainWindow):
 
         self._set_action_controls_enabled(False)
         self._action_task = _ActionTask(do_it)
-        self._action_task.finished.connect(self._on_action_done)
+        self._action_task.done.connect(self._on_action_done)
         self._action_task.start()
 
     def _on_trajectory_action(self, action) -> None:
@@ -1142,7 +1163,7 @@ class MainWindow(QMainWindow):
         self._set_action_controls_enabled(False)
         self._action_task = _ActionTask(do_it, accepts_progress=True)
         self._action_task.progress.connect(self._action_library_panel.update_progress)
-        self._action_task.finished.connect(self._on_action_done)
+        self._action_task.done.connect(self._on_action_done)
         self._action_task.start()
 
     def _execute_macro(self, macro: MacroService) -> None:
@@ -1178,22 +1199,34 @@ class MainWindow(QMainWindow):
 
         self._set_action_controls_enabled(False)
         self._action_task = _ActionTask(do_it)
-        self._action_task.finished.connect(self._on_action_done)
+        self._action_task.done.connect(self._on_action_done)
         self._action_task.start()
 
     def _on_action_done(self, result: str) -> None:
+        task = self._action_task
+        self._action_task = None
+        if task is not None:
+            task.wait(1000)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._gesture_grid.set_loading(False)
         self._action_library_panel.set_loading(False)
         self._action_library_panel.finish_progress(result)
         self._macro_btn.setEnabled(True)
         self._info_panel.set_current_action("--")
-        self._info_panel.set_status(result, ok=("失败" not in result and "错误" not in result))
+        self._info_panel.set_status(result, ok=not any(word in result for word in ("失败", "错误", "停止")))
         self._refresh_device_overview()
-        self._action_task = None
 
     def closeEvent(self, event) -> None:
         self._overview_timer.stop()
+        self._stop_event.set()
+        if self._camera_panel._teleop is not None:
+            self._camera_panel._stop_teleop()
+        if self._rps_panel._thread is not None and self._rps_panel._thread.isRunning():
+            self._rps_panel._stop_game()
+        task = self._action_task
+        self._action_task = None
+        if task is not None and task.isRunning():
+            task.wait(5000)
         if self._camera_service is not None and self._camera_service.is_running:
             self._stop_shared_camera()
         if self._o6_service is not None:

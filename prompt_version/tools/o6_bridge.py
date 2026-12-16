@@ -211,10 +211,6 @@ def iter_python_candidates() -> list[Path]:
     relative_candidates = [
         Path(".venv") / "Scripts" / "python.exe",
         Path(".venv") / "bin" / "python",
-        Path("1") / "linkerbot-python-sdk-main" / ".venv" / "Scripts" / "python.exe",
-        Path("1") / "linkerbot-python-sdk-main" / ".venv" / "bin" / "python",
-        Path("linkerbot-python-sdk-main") / ".venv" / "Scripts" / "python.exe",
-        Path("linkerbot-python-sdk-main") / ".venv" / "bin" / "python",
     ]
     for root in [BASE_DIR, APP_DIR, *BASE_DIR.parents]:
         for relative in relative_candidates:

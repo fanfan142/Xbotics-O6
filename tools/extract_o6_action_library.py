@@ -116,7 +116,10 @@ def extract_cache(archive: Path, cache_root: Path, force: bool) -> Path:
                 continue
             if not (member.name.endswith("/telemetry.npz") or member.name.endswith("/metadata.json")):
                 continue
-            out_path = target / member.name
+            rel_name = Path(member.name)
+            if rel_name.is_absolute() or ".." in rel_name.parts:
+                continue
+            out_path = target / rel_name
             out_path.parent.mkdir(parents=True, exist_ok=True)
             src = tf.extractfile(member)
             if src is None:
