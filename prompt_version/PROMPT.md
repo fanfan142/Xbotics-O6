@@ -76,7 +76,7 @@ Windows + PCAN 常见配置：
 - 无 exe：`python "__PROMPT_VERSION_DIR__/tools/o6_bridge.py" --json pose --preset open_hand`
 
 【判定规则】
-1. `doctor` 成功：说明 bridge、配置、基本环境正常。
+1. `doctor` 返回 `ok: true` 只说明 bridge 脚本本身可运行；还需查看 JSON 中的 `sdk_importable` 与 `pcan` 字段，才能判断环境和 PCAN 是否正常。
 2. `state` 成功：说明 O6 状态读取正常，通信链路正常。
 3. `pose --preset open_hand` 成功：说明动作控制正常。
 4. 某些固件/SDK 组合下，`version` 或 `doctor --probe` 可能超时。
@@ -117,11 +117,11 @@ Windows + PCAN 常见配置：
 - `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset count_two`
 - `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset count_five`
 
-带碰撞检查的动作：
+带碰撞检查的动作（注意：碰撞检查是动作前的基线扭矩检查，不是动作执行过程中的实时急停）：
 - `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset pinch_light --collision-check`
 - `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset pinch_medium --collision-stop`
 - `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset precision_grip --collision-check`
-- `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset close_hand --collision-stop`
+- `"__PROMPT_VERSION_DIR__/tools/o6_bridge.exe" --json pose --preset close_hand --collision-stop --allow-risky`（`close_hand` 属于高风险预设，需先向用户确认风险）
 
 高风险动作：
 以下动作默认按高风险处理：

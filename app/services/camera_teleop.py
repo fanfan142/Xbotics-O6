@@ -12,6 +12,7 @@ Calibration requires three poses:
 
 from __future__ import annotations
 
+import copy
 import math
 import threading
 import time
@@ -122,7 +123,8 @@ class CameraTeleop:
             self._calib_file = new_path if new_path.exists() or not old_path.exists() else old_path
         self._calib_file.parent.mkdir(parents=True, exist_ok=True)
 
-        self._calibration = dict(DEFAULT_CALIBRATION)
+        # 深拷贝，避免列表型默认值被实例间共享/意外改写
+        self._calibration = copy.deepcopy(DEFAULT_CALIBRATION)
         self._calibrated_modes: set[str] = set()
         self._calib_mode: Optional[str] = None
         self._calib_samples: list[dict] = []
@@ -263,6 +265,12 @@ class CameraTeleop:
     def start(self) -> None:
         if self._running:
             return
+        if self._control_thread is not None and self._control_thread.is_alive():
+            # 旧线程仍卡在一次 CAN 发送中：不能清 _control_stop 再起一条并行控制线程
+            self._control_thread.join(timeout=0.1)
+            if self._control_thread.is_alive():
+                return
+            self._control_thread = None
         self._running = True
         self._control_stop.clear()
         self._control_wakeup.clear()
@@ -276,7 +284,8 @@ class CameraTeleop:
         thread = self._control_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
-        self._control_thread = None
+        if thread is None or not thread.is_alive():
+            self._control_thread = None
         with self._command_lock:
             self._target_angles = None
 

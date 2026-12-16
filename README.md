@@ -9,7 +9,8 @@ Xbotics O6 控制台是一个用于控制灵心巧手 O6 的 Windows 桌面应�
 - **手势控制**：提供固定姿态的快捷控制
 - **数据集动作库**：内置 17 条从 Linkerhand Open-World Dataset 重新提取的 O6 右手六关节轨迹
 - **宏功能**：可把预设动作和数据集轨迹按顺序、次数组成队列执行
-- **软件保护**：轨迹播放统一经过速度、过冲和可选电流/力矩保护层
+- **软件保护**：预设、猜拳、宏与轨迹播放统一经过速度保护（含预设插值）、过冲和可选电流/力矩保护层
+- **控制源互斥**：摄像头跟随、猜拳与预设/轨迹/宏不会同时驱动同一只手；动作执行期间禁止启动跟随/猜拳，启动动作时会先停止跟随/猜拳
 - **OpenClaw 集成**：内置提示词生成入口，支持离线桥接调用
 - **可打包发布**：提供 PyInstaller 打包脚本与分发目录结构
 
@@ -196,7 +197,7 @@ python build_dist.py
 
 说明：PyInstaller onedir 布局下，`runtime/` 与 `assets/` 位于 `dist/Xbotics_O6控制台/_internal/`，`prompt_version/` 会同时放在分发包根目录（供 OpenClaw 直接引用）与 `_internal/`（供程序兜底读取）；应用内保存设置会写回 `_internal/runtime/config.json`。
 
-发布建议：源码提交到 Git 仓库，`dist/` 和 `build/` 保持忽略；zip/exe 作为 GitHub Release 附件上传，不直接提交到仓库。
+发布建议：源码提交到 Git 仓库，`dist/` 和 `build/` 保持忽略；`dist/Xbotics_O6控制台.zip`（内含 exe）作为 GitHub Release 附件由 `release.yml` 在推送 `v*` 标签时上传，不直接提交到仓库。
 
 ## 常见问题
 

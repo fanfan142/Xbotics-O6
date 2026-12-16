@@ -109,6 +109,10 @@ def _fault_to_text(value) -> str | None:
         if hasattr(faults, "to_list"):
             names = []
             for item in faults.to_list():
+                # 正常关节的 FaultCode.NONE.get_fault_names() 会返回 ["No faults"]，
+                # 只汇总真正有故障的关节，避免出现 “No faults、Overcurrent”。
+                if hasattr(item, "has_fault") and not item.has_fault():
+                    continue
                 if hasattr(item, "get_fault_names"):
                     names.extend(str(name) for name in item.get_fault_names())
             return "、".join(sorted(set(names))) if names else "无故障"
@@ -181,18 +185,21 @@ class O6Service:
         if self._hand is not None:
             self._connected = True
             return True
+        hand = None
         try:
-            self._hand = O6(
+            hand = O6(
                 side=self._side,
                 interface_name=self._interface_name,
                 interface_type=self._interface_type,
             )
-            self._stop_polling(self._hand)
-            self._ensure_motion_defaults(self._hand)
+            self._stop_polling(hand)
+            self._ensure_motion_defaults(hand)
+            self._hand = hand
             self._connected = True
             self._error = None
             return True
         except Exception as e:
+            self._release_hand(hand)
             self._hand = None
             self._connected = False
             self._motion_defaults_applied = False
@@ -201,86 +208,77 @@ class O6Service:
 
     def disconnect(self) -> None:
         with self._lock:
-            if self._hand is not None:
-                hand = self._hand
-                try:
-                    self._stop_polling(hand)
-                except Exception:
-                    pass
-                try:
-                    hand.close()
-                except Exception:
-                    pass
+            hand = self._hand
+            if hand is not None:
+                self._release_hand(hand)
                 self._hand = None
             self._connected = False
             self._motion_defaults_applied = False
             self._last_commanded_angles = None
 
-    def set_angles(self, angles: list[float], *, protected: bool = True) -> bool:
-        if not self._connected or self._hand is None:
-            return False
+    @staticmethod
+    def _release_hand(hand) -> None:
+        if hand is None:
+            return
         try:
-            targets = self._protected_targets(angles) if protected else [self._validate_target(angles)]
-            with self._lock:
+            O6Service._stop_polling(hand)
+        except Exception:
+            pass
+        try:
+            hand.close()
+        except Exception:
+            pass
+
+    def _drop_connection_locked(self, exc: Exception) -> None:
+        hand = self._hand
+        self._hand = None
+        self._connected = False
+        self._motion_defaults_applied = False
+        self._last_commanded_angles = None
+        self._error = str(exc)
+        self._release_hand(hand)
+
+    def set_angles(self, angles: list[float], *, protected: bool = True) -> bool:
+        with self._lock:
+            if not self._connected or self._hand is None:
+                return False
+            try:
+                # 目标序列计算（含速度保护的当前角度读取）必须与发送一样持有 _lock，
+                # 否则可能与另一线程的发送/读取/断开并发访问同一个 SDK 句柄。
+                targets = self._protected_targets(angles) if protected else [self._validate_target(angles)]
                 self._ensure_motion_defaults(self._hand)
-                for target in targets:
-                    self._hand.angle.set_angles(target)
-                    self._last_commanded_angles = list(target)
+                for item in targets:
+                    self._hand.angle.set_angles(item)
+                    self._last_commanded_angles = list(item)
                     if len(targets) > 1:
                         time.sleep(self._command_interval_s)
+            except Exception as exc:
+                # 在同一个锁区里清理，避免释放锁后另一线程已重连、这里误关新句柄
+                self._drop_connection_locked(exc)
+                return False
             self._error = None
             return True
-        except Exception as exc:
-            with self._lock:
-                hand = self._hand
-                self._hand = None
-                self._connected = False
-                self._motion_defaults_applied = False
-                self._last_commanded_angles = None
-                self._error = str(exc)
-                if hand is not None:
-                    try:
-                        self._stop_polling(hand)
-                    except Exception:
-                        pass
-                    try:
-                        hand.close()
-                    except Exception:
-                        pass
-            return False
 
     def execute_preset(self, preset_key: str) -> bool:
         angles = PRESET_POSES.get(preset_key)
         if angles is None:
             return False
-        return self.set_angles(angles, protected=False)
+        # 预设/猜拳/宏预设同样必须经过速度保护插值，避免单帧大跳变。
+        return self.set_angles(angles, protected=True)
 
     def get_angles(self) -> Optional[list[float]]:
         if not self._connected or self._hand is None:
             return None
-        try:
-            with self._lock:
+        with self._lock:
+            if not self._connected or self._hand is None:
+                return None
+            try:
                 angles = self._read_angles(self._hand)
+            except Exception as exc:
+                self._drop_connection_locked(exc)
+                return None
             self._error = None
             return angles
-        except Exception as exc:
-            with self._lock:
-                hand = self._hand
-                self._hand = None
-                self._connected = False
-                self._motion_defaults_applied = False
-                self._last_commanded_angles = None
-                self._error = str(exc)
-                if hand is not None:
-                    try:
-                        self._stop_polling(hand)
-                    except Exception:
-                        pass
-                    try:
-                        hand.close()
-                    except Exception:
-                        pass
-            return None
 
     def get_device_state(self, blocking: bool = False, timeout_ms: float = 100) -> O6DeviceState:
         state = O6DeviceState(
@@ -320,7 +318,9 @@ class O6Service:
         start = self._last_commanded_angles
         if start is None and self._hand is not None:
             try:
-                start = self._read_angles(self._hand, blocking=False)
+                # 首次下发前缓存为空，必须阻塞读取一次实际角度作为插值起点；
+                # 否则第一次大幅跳变会绕过速度保护直接单条下发。
+                start = self._read_angles(self._hand, blocking=True)
             except Exception:
                 start = None
         if start is None or len(start) != 6:
@@ -340,7 +340,7 @@ class O6Service:
         target = [float(v) for v in angles]
         if len(target) != 6:
             raise ValueError(f"Expected 6 angles, got {len(target)}")
-        if any(v < 0.0 or v > 100.0 for v in target):
+        if any(not math.isfinite(v) or v < 0.0 or v > 100.0 for v in target):
             raise ValueError(f"SDK angle out of range [0, 100]: {target}")
         return target
 

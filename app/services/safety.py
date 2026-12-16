@@ -38,9 +38,9 @@ def validate_trajectory(points: np.ndarray, units: str, qpos_max: float = QPOS_M
     if not np.isfinite(arr).all():
         raise SafetyError("轨迹包含 NaN 或 inf")
     if units == "dataset_qpos":
-        upper = float(qpos_max) + 1e-4
-        if upper <= 0:
+        if not math.isfinite(float(qpos_max)) or float(qpos_max) <= 0:
             raise SafetyError("qpos_max 必须为正数")
+        upper = float(qpos_max) + 1e-4
         if float(np.min(arr)) < -1e-6 or float(np.max(arr)) > upper:
             raise SafetyError(f"dataset_qpos 超出预期范围 [0, {float(qpos_max):.4f}]：min={float(np.min(arr)):.4f}, max={float(np.max(arr)):.4f}")
     elif units in {"preset_percent", "sdk_percent"}:
@@ -58,7 +58,7 @@ def max_abs_step(points: np.ndarray) -> float:
 
 
 def limit_step_sequence(points: np.ndarray, max_step: float) -> np.ndarray:
-    if max_step <= 0:
+    if not math.isfinite(float(max_step)) or max_step <= 0:
         raise SafetyError("最大每帧步长必须为正数")
     arr = np.asarray(points, dtype=np.float32)
     if len(arr) < 2:
@@ -76,9 +76,12 @@ def limit_step_sequence(points: np.ndarray, max_step: float) -> np.ndarray:
 
 
 def qpos_to_sdk(qpos: np.ndarray, qpos_max: float = QPOS_MAX_DEFAULT, mapping: str = "invert", thumb_abd_mode: str = "same") -> np.ndarray:
-    if qpos_max <= 0:
+    if not math.isfinite(float(qpos_max)) or qpos_max <= 0:
         raise SafetyError("qpos_max 必须为正数")
-    norm = np.clip(np.asarray(qpos, dtype=np.float32) / float(qpos_max), 0.0, 1.0)
+    raw = np.asarray(qpos, dtype=np.float32)
+    if raw.ndim == 1:
+        raw = raw.reshape(1, -1)
+    norm = np.clip(raw / float(qpos_max), 0.0, 1.0)
     if mapping == "invert":
         sdk = (1.0 - norm) * 100.0
     elif mapping == "direct":
@@ -99,7 +102,7 @@ def qpos_to_sdk(qpos: np.ndarray, qpos_max: float = QPOS_MAX_DEFAULT, mapping: s
 
 
 def sdk_to_qpos(sdk_angles: np.ndarray, qpos_max: float = QPOS_MAX_DEFAULT, mapping: str = "invert", thumb_abd_mode: str = "same") -> np.ndarray:
-    if qpos_max <= 0:
+    if not math.isfinite(float(qpos_max)) or qpos_max <= 0:
         raise SafetyError("qpos_max 必须为正数")
     sdk = np.clip(np.asarray(sdk_angles, dtype=np.float32), 0.0, 100.0)
     if sdk.ndim == 1:
@@ -118,7 +121,8 @@ def sdk_to_qpos(sdk_angles: np.ndarray, qpos_max: float = QPOS_MAX_DEFAULT, mapp
         elif thumb_abd_mode == "direct":
             qpos[:, 1] = norm[:, 1] * float(qpos_max)
         elif thumb_abd_mode == "hold-open":
-            qpos[:, 1] = 0.0
+            # qpos_to_sdk 中 hold-open 固定下发 SDK 100；反解需与 qpos 映射方向一致
+            qpos[:, 1] = float(qpos_max) if mapping == "direct" else 0.0
         else:
             raise SafetyError(f"未知拇指外展映射：{thumb_abd_mode}")
     return np.clip(qpos, 0.0, float(qpos_max)).astype(np.float32)
@@ -139,12 +143,21 @@ def to_sdk_trajectory(points: np.ndarray, units: str, config: SafetyConfig) -> n
 def check_current_limit(state, config: SafetyConfig) -> None:
     if not config.current_protection_enabled or config.max_effort_or_current <= 0:
         return
-    values = state.current or state.effort or state.torque
+    values = next(
+        (v for v in (state.current, state.effort, state.torque) if v is not None and len(v) > 0),
+        None,
+    )
     if values is None:
         if config.stop_on_read_error:
             raise SafetyError("电流/力矩保护已开启，但当前 SDK 未返回可读数据")
         return
-    peak = max(abs(float(v)) for v in values)
+    try:
+        floats = [float(v) for v in values]
+    except (TypeError, ValueError) as exc:
+        raise SafetyError(f"电流/力矩数据无法解析：{exc}") from exc
+    if not all(math.isfinite(v) for v in floats):
+        raise SafetyError("电流/力矩数据包含 NaN 或 inf，无法确认是否超限")
+    peak = max(abs(v) for v in floats)
     if peak > config.max_effort_or_current:
         raise SafetyError(f"电流/力矩超过阈值：{peak:.2f} > {config.max_effort_or_current:.2f}")
 
@@ -159,7 +172,10 @@ def check_overshoot(target: np.ndarray, observed_sdk_angles: list[float] | None,
     observed = np.asarray(observed_sdk_angles, dtype=np.float32)
     if observed.shape != (JOINT_COUNT,):
         raise SafetyError(f"当前角度数量不是 6：shape={observed.shape}")
+    if not np.isfinite(observed).all():
+        raise SafetyError("当前角度包含 NaN 或 inf，无法确认是否过冲")
     target_arr = np.asarray(target, dtype=np.float32)
+    mask = np.ones(JOINT_COUNT, dtype=bool)
     if units == "dataset_qpos":
         observed_arr = sdk_to_qpos(
             observed,
@@ -167,9 +183,13 @@ def check_overshoot(target: np.ndarray, observed_sdk_angles: list[float] | None,
             mapping=config.qpos_mapping,
             thumb_abd_mode=config.thumb_abd_mode,
         )[0]
+        if config.thumb_abd_mode == "hold-open":
+            # hold-open 下 qpos_to_sdk 忽略轨迹的拇指外展列并固定下发 100，
+            # 过冲比较也必须忽略该列，否则必然误报偏差。
+            mask[1] = False
     else:
         observed_arr = observed
-    error = float(np.max(np.abs(observed_arr - target_arr)))
+    error = float(np.max(np.abs(observed_arr[mask] - target_arr[mask])))
     if error > config.overshoot_tolerance:
         raise SafetyError(f"执行后姿态偏差过大：{error:.4f} > {config.overshoot_tolerance:.4f}")
     return error

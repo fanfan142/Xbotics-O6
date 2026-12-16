@@ -17,6 +17,15 @@ BUNDLED_PROMPT_DIR = INTERNAL_DIR / "prompt_version"
 PROMPT_TEMPLATE = PROMPT_DIR / "PROMPT.md"
 USER_GUIDE = APP_DIR / "README.txt"
 ARCHIVE_BASE = DIST_DIR / APP_NAME
+REQUIRED_DIST_FILES = (
+    APP_DIR / f"{APP_NAME}.exe",
+    USER_GUIDE,
+    PROMPT_TEMPLATE,
+    INTERNAL_DIR / "assets" / "hand_landmarker.task",
+    INTERNAL_DIR / "runtime" / "config.json",
+    INTERNAL_DIR / "runtime" / "action_library" / "manifest.json",
+    BUNDLED_PROMPT_DIR / "PROMPT.md",
+)
 
 
 def clean() -> None:
@@ -50,12 +59,21 @@ def archive_dist() -> Path:
     return Path(archive_path)
 
 
+def verify_artifacts(archive_path: Path) -> None:
+    missing = [str(path) for path in REQUIRED_DIST_FILES if not path.is_file()]
+    if missing:
+        raise RuntimeError("Build output is missing required files:\n" + "\n".join(missing))
+    if not archive_path.is_file() or archive_path.stat().st_size == 0:
+        raise RuntimeError(f"Archive is missing or empty: {archive_path}")
+
+
 def main() -> None:
     clean()
     run_pyinstaller()
     relocate_prompt_version()
     write_user_guide()
     archive_path = archive_dist()
+    verify_artifacts(archive_path)
     safe_app_dir = str(APP_DIR).encode("ascii", "backslashreplace").decode("ascii")
     safe_archive_path = str(archive_path).encode("ascii", "backslashreplace").decode("ascii")
     print(f"Build ready: {safe_app_dir}")

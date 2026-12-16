@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
 from app.models.action_library import JOINT_ORDER
-from app.services.safety import validate_trajectory
+from app.services.safety import QPOS_MAX_DEFAULT, validate_trajectory
 from app.services.trajectory_player import load_csv_trajectory
 
 
@@ -22,13 +24,18 @@ def import_trajectory_csv(
     label_zh: str,
     category: str = "导入轨迹",
     units: str = "dataset_qpos",
+    qpos_max: float = QPOS_MAX_DEFAULT,
 ) -> dict:
     trajectory = load_csv_trajectory(source_csv, units=units)
     if trajectory.joint_order != JOINT_ORDER:
         raise ValueError(f"关节顺序不匹配：{trajectory.joint_order}")
-    validate_trajectory(trajectory.points, units)
+    validate_trajectory(trajectory.points, units, qpos_max=qpos_max)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"动作库 manifest 格式无效：{manifest_path}")
     actions = manifest.setdefault("actions", [])
+    if not isinstance(actions, list):
+        raise ValueError("动作库 manifest 的 actions 字段必须是列表")
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base_id = f"imported_{timestamp}_{_slugify(source_csv.stem)}"
@@ -58,5 +65,20 @@ def import_trajectory_csv(
     }
     actions.append(action)
     manifest["generated_at"] = datetime.now().isoformat(timespec="seconds")
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return action
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """先写临时文件再 os.replace，避免写入中断留下半截 manifest。"""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

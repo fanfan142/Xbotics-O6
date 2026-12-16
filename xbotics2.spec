@@ -10,12 +10,26 @@ vendor_dir = prompt_version_dir / "vendor"
 mediapipe_dir = Path(mediapipe.__file__).resolve().parent
 
 
+def bundle_files(source_dir, target_dir):
+    """Yield datas entries for files under source_dir, skipping Python bytecode caches."""
+    target_root = Path(target_dir)
+    for path in sorted(source_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(source_dir)
+        if "__pycache__" in rel.parts or path.suffix in {".pyc", ".pyo"}:
+            continue
+        dest = target_root.joinpath(*rel.parent.parts).as_posix() if rel.parent.parts else target_dir
+        yield (str(path), dest)
+
+
 datas = [
     (str(project_root / "assets"), "assets"),
     (str(project_root / "runtime"), "runtime"),
-    (str(prompt_version_dir), "prompt_version"),
-    (str(mediapipe_dir), "mediapipe"),
-    (str(mediapipe_dir / "tasks" / "c" / "libmediapipe.dll"), "mediapipe/tasks/c"),
+    # Traverse explicitly so __pycache__/*.pyc from the build machine are not shipped.
+    # mediapipe_dir already contains tasks/c/libmediapipe.dll, so no extra entry is needed.
+    *bundle_files(prompt_version_dir, "prompt_version"),
+    *bundle_files(mediapipe_dir, "mediapipe"),
 ]
 
 hiddenimports = [
@@ -43,7 +57,6 @@ hiddenimports = [
 
 excludes = ["PyQt5", "PyQt6", "PySide2"]
 
-block_cipher = None
 
 a = Analysis(
     ['main.py'],

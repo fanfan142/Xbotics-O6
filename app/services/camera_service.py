@@ -138,6 +138,8 @@ class GestureDebouncer:
         if gesture not in {"Rock", "Paper", "Scissors"}:
             self._last_seen = None
             self._count = 0
+            # 手势中断（未检测到/Unknown）后，同一手势再次稳定出现应重新上报
+            self._confirmed = None
             return None
 
         if gesture == self._last_seen:
@@ -145,6 +147,7 @@ class GestureDebouncer:
         else:
             self._last_seen = gesture
             self._count = 1
+            self._confirmed = None
 
         if self._count >= self._required_frames and gesture != self._confirmed:
             self._confirmed = gesture
@@ -262,4 +265,8 @@ class CameraService:
         return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
     def __del__(self) -> None:
-        self.stop()
+        try:
+            self.stop()
+        except Exception:
+            # 解释器退出/对象未完全初始化时避免 __del__ 抛出 "Exception ignored"
+            pass

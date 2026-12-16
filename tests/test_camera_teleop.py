@@ -1,3 +1,4 @@
+import threading
 import time
 from types import SimpleNamespace
 
@@ -5,13 +6,16 @@ from app.services.camera_service import HandDetection
 from app.services.camera_teleop import CameraTeleop, map_by_calibration
 
 
-class SlowFakeO6:
-    def __init__(self, delay_s: float = 0.15) -> None:
-        self.delay_s = delay_s
+class BlockingFakeO6:
+    def __init__(self) -> None:
+        self.send_started = threading.Event()
+        self.send_release = threading.Event()
         self.commands: list[list[float]] = []
 
     def set_angles(self, angles, *, protected=True):
-        time.sleep(self.delay_s)
+        self.send_started.set()
+        if not self.send_release.wait(timeout=2.0):
+            raise TimeoutError("test never released the blocked CAN send")
         self.commands.append(list(angles))
         return True
 
@@ -30,7 +34,7 @@ def _landmarks():
 
 
 def test_process_detection_does_not_block_on_can_send(tmp_path):
-    fake_o6 = SlowFakeO6()
+    fake_o6 = BlockingFakeO6()
     teleop = CameraTeleop(
         camera_service=None,
         o6_service=fake_o6,
@@ -41,18 +45,21 @@ def test_process_detection_does_not_block_on_can_send(tmp_path):
 
     teleop.start()
     try:
-        start = time.monotonic()
         angles = teleop.process_detection(detection)
-        elapsed = time.monotonic() - start
 
         assert angles is not None
-        assert elapsed < fake_o6.delay_s / 2
+        # The control thread must pick up the target and block inside the slow CAN send,
+        # while process_detection has already returned to the camera loop.
+        assert fake_o6.send_started.wait(timeout=1.0)
+        assert fake_o6.commands == []
 
+        fake_o6.send_release.set()
         deadline = time.monotonic() + 1.0
         while not fake_o6.commands and time.monotonic() < deadline:
             time.sleep(0.01)
         assert fake_o6.commands
     finally:
+        fake_o6.send_release.set()
         teleop.stop()
 
 

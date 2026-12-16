@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -57,17 +60,49 @@ class AppConfig:
     action_library: ActionLibraryConfig = field(default_factory=ActionLibraryConfig)
 
 
+def _coerce_value(default, value):
+    """按默认值类型收窄手工编辑/旧版本配置，类型不符或非有限数时回退默认值。"""
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else default
+    if isinstance(default, int):
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return default
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(number):
+            return default
+        return int(number)
+    if isinstance(default, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return default
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return number if math.isfinite(number) else default
+    if isinstance(default, str):
+        return value if isinstance(value, str) else default
+    return value
+
+
 def _merge_dataclass(cls, payload: dict | None):
     obj = cls()
     if not isinstance(payload, dict):
         return obj
-    valid = set(obj.__dataclass_fields__.keys())
-    values = {key: value for key, value in payload.items() if key in valid}
-    return cls(**{**asdict(obj), **values})
+    defaults = {key: getattr(obj, key) for key in obj.__dataclass_fields__}
+    values = {
+        key: _coerce_value(defaults[key], value)
+        for key, value in payload.items()
+        if key in defaults
+    }
+    return cls(**{**defaults, **values})
 
 
 def app_config_from_dict(payload: dict | None) -> AppConfig:
-    payload = payload or {}
+    if not isinstance(payload, dict):
+        payload = {}
     return AppConfig(
         o6=_merge_dataclass(O6Config, payload.get("o6")),
         ui=_merge_dataclass(UIConfig, payload.get("ui")),
@@ -79,9 +114,25 @@ def app_config_from_dict(payload: dict | None) -> AppConfig:
 def load_app_config(path: Path) -> AppConfig:
     if not path.exists():
         return AppConfig()
-    return app_config_from_dict(json.loads(path.read_text(encoding="utf-8")))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # 配置损坏或不可读时回退默认值，避免手工编辑出错导致主程序无法启动
+        return AppConfig()
+    return app_config_from_dict(payload)
 
 
 def save_app_config(path: Path, config: AppConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(config), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    text = json.dumps(asdict(config), ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

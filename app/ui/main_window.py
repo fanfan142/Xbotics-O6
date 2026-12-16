@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.constants import (
+    BUNDLE_DATA_DIR,
     DEFAULT_WINDOW_HEIGHT,
     DEFAULT_WINDOW_TITLE,
     DEFAULT_WINDOW_WIDTH,
@@ -22,7 +23,7 @@ from app.constants import (
     PROMPT_VERSION_SOURCE_DIR,
     RUNTIME_CONFIG_PATH,
 )
-from app.models.config_models import AppConfig, load_app_config, save_app_config
+from app.models.config_models import load_app_config, save_app_config
 from app.services.action_importer import import_trajectory_csv
 from app.services.action_library_service import ActionLibraryService
 from app.services.camera_service import annotate_hand_overlay
@@ -100,21 +101,23 @@ QProgressBar::chunk {
 }
 """
 
-ACTION_REFRESH_INTERVAL_MS = 200
-ACTION_REFRESH_TICKS = 5
-
-
 def _probe_cameras() -> list[dict]:
     results = []
     for idx in range(5):
+        cap = None
         try:
             cap = cv2.VideoCapture(idx)
             if cap.isOpened():
                 backend = cap.getBackendName()
-                cap.release()
                 results.append({"index": idx, "name": f"Camera {idx} ({backend})"})
         except Exception:
             pass
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
     return results
 
 
@@ -197,6 +200,8 @@ class InfoPanel(QFrame):
             if i < len(angles):
                 value = angles[i]
                 self._joints[name].setText(value if isinstance(value, str) else f"{value:.0f}")
+            else:
+                self._joints[name].setText("--")
 
     def set_display_options(self, show_angles: bool, show_effort: bool, show_temperature: bool, show_fault: bool) -> None:
         for row in self._joint_rows:
@@ -266,7 +271,7 @@ class GestureGrid(QFrame):
 
     def set_loading(self, loading: bool) -> None:
         self._active_key = None
-        self._set_buttons_enabled(True)
+        self._set_buttons_enabled(not loading)
 
     def _set_buttons_enabled(self, enabled: bool) -> None:
         for btn in self._btns.values():
@@ -305,12 +310,23 @@ class ActionLibraryPanel(QFrame):
         self._empty.setStyleSheet("color: #64748b;")
         self._body.addWidget(self._empty)
 
-    def set_actions_by_category(self, grouped) -> None:
-        while self._body.count():
-            item = self._body.takeAt(0)
+    @staticmethod
+    def _clear_layout(layout) -> None:
+        # 只处理 item.widget() 会漏掉嵌套 grid 里的按钮（旧按钮仍挂在父 widget 上可见），
+        # 因此需要递归清理子布局并删除子布局本身
+        while layout.count():
+            item = layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+                continue
+            child = item.layout()
+            if child is not None:
+                ActionLibraryPanel._clear_layout(child)
+                child.deleteLater()
+
+    def set_actions_by_category(self, grouped) -> None:
+        self._clear_layout(self._body)
         self._btns.clear()
         if not grouped:
             self._empty = QLabel("动作库为空")
@@ -379,12 +395,13 @@ class _CameraThread(QThread):
 
 
 class CameraPanel(QFrame):
-    def __init__(self, o6_service=None, info_panel=None) -> None:
+    def __init__(self, o6_service=None, info_panel=None, start_guard=None) -> None:
         super().__init__()
         self.setObjectName("Card")
         self._service = None
         self._o6 = o6_service
         self._info_panel = info_panel
+        self._start_guard = start_guard
         self._teleop = None
         self._mirror = True
 
@@ -446,12 +463,16 @@ class CameraPanel(QFrame):
         self._camera_lbl.setPixmap(pixmap)
 
         if self._teleop is not None and self._teleop.is_running:
-            teleop_angles = self._teleop.process_detection(detection)
-            if teleop_angles and self._info_panel:
-                self._info_panel.update_all_joints(teleop_angles)
-                self._gesture_lbl.setText("角度：" + " / ".join(f"{int(v):02d}" for v in teleop_angles))
-                self._update_calib_status()
-                return
+            if self._o6 is None or not getattr(self._o6, "is_connected", False):
+                # 设备断开后自动结束跟随，避免界面仍显示“跟随中”但指令全部发往失效句柄
+                self._stop_teleop()
+            else:
+                teleop_angles = self._teleop.process_detection(detection)
+                if teleop_angles and self._info_panel:
+                    self._info_panel.update_all_joints(teleop_angles)
+                    self._gesture_lbl.setText("角度：" + " / ".join(f"{int(v):02d}" for v in teleop_angles))
+                    self._update_calib_status()
+                    return
 
         gesture = detection.gesture if detection else None
         self._gesture_lbl.setText(f"手势：{gesture or '--'}")
@@ -474,6 +495,11 @@ class CameraPanel(QFrame):
         if self._service is None or not self._service.is_running:
             self._gesture_lbl.setText("请先启动摄像头")
             return
+        if self._start_guard is not None:
+            allowed, reason = self._start_guard()
+            if not allowed:
+                self._gesture_lbl.setText(reason)
+                return
         if self._teleop is not None:
             self._stop_teleop()
 
@@ -483,6 +509,10 @@ class CameraPanel(QFrame):
         side = getattr(self._o6, "side", getattr(self._o6, "_side", "right"))
         self._teleop.set_target_handedness(side)
         self._teleop.start()
+        if not self._teleop.is_running:
+            self._gesture_lbl.setText("跟随启动失败：上一控制线程尚未退出")
+            self._teleop = None
+            return
         self._teleop_btn.setText("停止跟随")
         self._gesture_lbl.setText("跟随中...")
         self._update_calib_status()
@@ -494,6 +524,7 @@ class CameraPanel(QFrame):
         self._teleop_btn.setText("启动跟随")
         if self._service and self._service.is_running:
             self._gesture_lbl.setText("手势：--")
+        self._update_calib_status()
 
     def _on_calib_open(self) -> None:
         if self._teleop is None:
@@ -570,10 +601,11 @@ class _RPSTask(QThread):
 
 
 class RSPanel(QFrame):
-    def __init__(self, o6_service=None) -> None:
+    def __init__(self, o6_service=None, start_guard=None) -> None:
         super().__init__()
         self.setObjectName("Card")
         self._o6 = o6_service
+        self._start_guard = start_guard
         self._service = None
         self._mirror = True
         self._thread: _RPSTask | None = None
@@ -621,6 +653,11 @@ class RSPanel(QFrame):
         if self._service is None or not self._service.is_running:
             self._result_lbl.setText("请先启动摄像头")
             return False
+        if self._start_guard is not None:
+            allowed, reason = self._start_guard()
+            if not allowed:
+                self._result_lbl.setText(reason)
+                return False
         self._start_btn.setText("停止猜拳")
         self._start_btn.setEnabled(True)
         self._thread = _RPSTask(self._current_frame_data)
@@ -669,6 +706,9 @@ class RSPanel(QFrame):
 
     def _on_result(self, player, computer, outcome) -> None:
         thread = self._thread
+        if thread is None:
+            # 停止/关闭竞赛后迟到的队列信号：丢弃，避免仍驱动 O6 或改写比分
+            return
         self._thread = None
         if thread is not None:
             thread.wait(1000)
@@ -695,6 +735,8 @@ class RSPanel(QFrame):
 
     def _on_failed(self, message: str) -> None:
         thread = self._thread
+        if thread is None:
+            return
         self._thread = None
         if thread is not None:
             thread.wait(1000)
@@ -769,6 +811,7 @@ class MainWindow(QMainWindow):
         self._trajectory_player = TrajectoryPlayer(self._safety_config)
         self._action_library_service = ActionLibraryService(self._action_manifest_path())
         self._trajectory_actions = []
+        self._library_error: str | None = None
         self._overview_timer = QTimer(self)
         self._overview_timer.setInterval(1000)
         self._overview_timer.timeout.connect(self._refresh_device_overview)
@@ -852,8 +895,10 @@ class MainWindow(QMainWindow):
         right.addWidget(camera_bar)
 
         self._camera_tabs = QTabWidget()
-        self._camera_panel = CameraPanel(o6_service=None, info_panel=self._info_panel)
-        self._rps_panel = RSPanel(o6_service=None)
+        self._camera_panel = CameraPanel(
+            o6_service=None, info_panel=self._info_panel, start_guard=self._guard_teleop_start
+        )
+        self._rps_panel = RSPanel(o6_service=None, start_guard=self._guard_rps_start)
         self._camera_tabs.addTab(self._camera_panel, "摄像头跟随")
         self._camera_tabs.addTab(self._rps_panel, "猜拳互动")
         right.addWidget(self._camera_tabs, 3)
@@ -880,18 +925,22 @@ class MainWindow(QMainWindow):
 
     def _action_manifest_path(self) -> Path:
         path = Path(self._config.action_library.path)
-        return path if path.is_absolute() else Path(__file__).resolve().parents[2] / path
+        return path if path.is_absolute() else BUNDLE_DATA_DIR / path
 
-    def _load_action_library(self) -> None:
+    def _load_action_library(self) -> bool:
         try:
             self._action_library_service = ActionLibraryService(self._action_manifest_path())
             self._trajectory_actions = self._action_library_service.load()
             self._action_library_service.validate_files()
             self._action_library_panel.set_actions_by_category(self._action_library_service.by_category())
+            self._library_error = None
+            return True
         except Exception as exc:
+            self._library_error = str(exc)
             self._trajectory_actions = []
             self._action_library_panel.set_actions_by_category({})
             self._info_panel.set_status(f"动作库加载失败（{exc}）", ok=False)
+            return False
 
     def _init_o6(self) -> None:
         try:
@@ -903,17 +952,23 @@ class MainWindow(QMainWindow):
                 default_acceleration=self._config.o6.default_acceleration,
                 default_torque=self._config.o6.default_torque,
                 speed_protection_enabled=self._config.safety.speed_protection_enabled,
-                max_sdk_step_per_command=max(1.0, self._config.safety.max_step_per_frame * 100.0 / max(self._config.action_library.qpos_max, 1e-6)),
+                # 与 safety.to_sdk_trajectory 的 +1e-6 容差保持一致，避免边界帧被误拆成两个子指令；
+                # 不用 1.0 兜底，否则较小的 max_step_per_frame 会被静默放宽。
+                max_sdk_step_per_command=max(
+                    1e-6,
+                    (self._config.safety.max_step_per_frame + 1e-6) * 100.0 / max(self._config.action_library.qpos_max, 1e-6),
+                ),
                 command_interval_s=self._config.safety.min_frame_dt_s,
             )
             self._o6_service = service
+            library_suffix = f"；动作库加载失败（{self._library_error}）" if self._library_error else ""
             if service.connect():
-                self._info_panel.set_status("O6 已连接", ok=True)
+                self._info_panel.set_status(f"O6 已连接{library_suffix}", ok=not self._library_error)
                 self._connect_btn.setText("重连")
                 self._overview_timer.start()
                 self._refresh_device_overview()
             else:
-                self._info_panel.set_status(f"O6 未连接（{service.connection_error or '等待上电'}）", ok=False)
+                self._info_panel.set_status(f"O6 未连接（{service.connection_error or '等待上电'}）{library_suffix}", ok=False)
                 self._overview_timer.start()
                 self._refresh_device_overview()
             self._camera_panel._o6 = service
@@ -922,6 +977,9 @@ class MainWindow(QMainWindow):
             self._info_panel.set_status(f"O6 初始化失败（{exc}）", ok=False)
 
     def _connect_o6(self) -> None:
+        if self._camera_panel._teleop is not None:
+            # 跟随对象固化了旧的 O6Service 引用，重建连接前先停止
+            self._camera_panel._stop_teleop()
         if self._o6_service is not None:
             self._o6_service.disconnect()
         self._o6_service = None
@@ -935,7 +993,12 @@ class MainWindow(QMainWindow):
         old_safety = self._config.safety
         old_qpos_max = self._config.action_library.qpos_max
         self._config = dialog.result_config()
-        save_app_config(RUNTIME_CONFIG_PATH, self._config)
+        saved_ok = True
+        try:
+            save_app_config(RUNTIME_CONFIG_PATH, self._config)
+        except OSError as exc:
+            saved_ok = False
+            QMessageBox.warning(self, "设置", f"配置保存失败：{exc}\n本次设置仅在当前运行期间生效。")
         self._safety_config = self._build_safety_config()
         self._trajectory_player = TrajectoryPlayer(self._safety_config)
         self._info_panel.set_display_options(
@@ -944,7 +1007,7 @@ class MainWindow(QMainWindow):
             self._config.ui.show_temperature,
             self._config.ui.show_fault,
         )
-        self._load_action_library()
+        library_ok = self._load_action_library()
         # O6Service 的速度保护/步长/帧间隔在构造时固化，相关设置变化后需要重建连接才能生效
         needs_o6_rebuild = (
             self._config.o6 != old_o6
@@ -955,7 +1018,16 @@ class MainWindow(QMainWindow):
         )
         if needs_o6_rebuild:
             self._connect_o6()
-        self._info_panel.set_status("设置已保存", ok=True)
+        prefix = "设置已保存" if saved_ok else "设置已应用但未保存"
+        if not library_ok:
+            self._info_panel.set_status(f"{prefix}，但动作库加载失败（{self._library_error}）", ok=False)
+        elif needs_o6_rebuild and (self._o6_service is None or not self._o6_service.is_connected):
+            reason = self._o6_service.connection_error if self._o6_service is not None else None
+            self._info_panel.set_status(f"{prefix}，但 O6 未连接（{reason or '初始化失败'}）", ok=False)
+        elif not saved_ok:
+            self._info_panel.set_status("设置已应用，但配置文件保存失败", ok=False)
+        else:
+            self._info_panel.set_status("设置已保存", ok=True)
 
     def _refresh_action_library_from_settings(self) -> None:
         self._load_action_library()
@@ -972,7 +1044,13 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         try:
-            action = import_trajectory_csv(Path(path), self._action_manifest_path(), label, units=units)
+            action = import_trajectory_csv(
+                Path(path),
+                self._action_manifest_path(),
+                label,
+                units=units,
+                qpos_max=self._config.action_library.qpos_max,
+            )
             self._load_action_library()
             QMessageBox.information(self, "导入轨迹", f"已导入：{action['label_zh']}")
         except Exception as exc:
@@ -990,6 +1068,9 @@ class MainWindow(QMainWindow):
         self._gesture_grid._set_buttons_enabled(enabled)
         self._action_library_panel.set_loading(not enabled)
         self._macro_btn.setEnabled(enabled)
+        # 执行期间禁止重连/改设置，避免 O6Service 被中途断开替换、轨迹句柄失效
+        self._connect_btn.setEnabled(enabled)
+        self._settings_btn.setEnabled(enabled)
 
     def _populate_shared_cameras(self) -> None:
         devices = _probe_cameras()
@@ -1005,8 +1086,9 @@ class MainWindow(QMainWindow):
     def _on_shared_camera_changed(self, index: int) -> None:
         self._camera_index = int(self._camera_combo.currentData() or 0)
         if self._camera_service is not None and self._camera_service.is_running:
-            self._stop_shared_camera()
-            self._start_shared_camera()
+            # 旧线程未停下时不能覆盖 _camera_thread，否则旧线程失去引用仍在发帧
+            if self._stop_shared_camera():
+                self._start_shared_camera()
 
     def _on_shared_mirror_changed(self, state: int) -> None:
         self._mirror = bool(state)
@@ -1023,7 +1105,14 @@ class MainWindow(QMainWindow):
 
     def _start_shared_camera(self) -> bool:
         from app.services.camera_service import CameraService
-        self._camera_index = int(self._camera_combo.currentData() or 0)
+        try:
+            index = int(self._camera_combo.currentData())
+        except (TypeError, ValueError):
+            index = -1
+        if index < 0:
+            self._camera_status_lbl.setText("状态：未检测到可用摄像头")
+            return False
+        self._camera_index = index
         self._camera_service = CameraService(camera_index=self._camera_index)
         if not self._camera_service.start():
             self._camera_status_lbl.setText("状态：摄像头无法打开")
@@ -1065,6 +1154,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_shared_frame(self, frame, detection) -> None:
+        # 猜拳页隐藏时也刷新其最新帧缓存，避免切 Tab 后 _RPSTask 反复使用旧帧
+        self._rps_panel._latest_frame_detection = (frame, detection)
         current = self._camera_tabs.currentWidget()
         if current is self._rps_panel:
             self._rps_panel._on_shared_frame(frame, detection)
@@ -1105,6 +1196,9 @@ class MainWindow(QMainWindow):
         OpenClawHelpDialog(self, text).exec()
 
     def _refresh_device_overview(self) -> None:
+        if self._action_task is not None:
+            # 轨迹/宏执行期间 O6Service 锁可能被多段插值长时间占用，跳过总览刷新避免卡 UI
+            return
         if self._o6_service is None:
             self._info_panel.update_all_joints(["--"] * 6)
             return
@@ -1117,9 +1211,39 @@ class MainWindow(QMainWindow):
                 return label
         return preset_key
 
+    def _teleop_is_active(self) -> bool:
+        teleop = self._camera_panel._teleop
+        return teleop is not None and teleop.is_running
+
+    def _rps_is_active(self) -> bool:
+        thread = self._rps_panel._thread
+        return thread is not None and thread.isRunning()
+
+    def _stop_motion_sources(self) -> None:
+        """动作类控制（预设/轨迹/宏）启动前停止摄像头跟随与猜拳，保证单只手同一时间只有一个控制源。"""
+        if self._teleop_is_active():
+            self._camera_panel._stop_teleop()
+        if self._rps_is_active():
+            self._rps_panel._stop_game()
+
+    def _guard_teleop_start(self) -> tuple[bool, str]:
+        if self._action_task is not None:
+            return False, "动作执行中，请等待完成后再启动跟随"
+        if self._rps_is_active():
+            self._rps_panel._stop_game()
+        return True, ""
+
+    def _guard_rps_start(self) -> tuple[bool, str]:
+        if self._action_task is not None:
+            return False, "动作执行中，请等待完成后再开始猜拳"
+        if self._teleop_is_active():
+            self._camera_panel._stop_teleop()
+        return True, ""
+
     def _on_gesture(self, preset_key: str) -> None:
         if self._action_task is not None:
             return
+        self._stop_motion_sources()
         self._stop_event.clear()
         self.setCursor(Qt.CursorShape.WaitCursor)
         label = self._preset_label(preset_key)
@@ -1143,6 +1267,7 @@ class MainWindow(QMainWindow):
     def _on_trajectory_action(self, action) -> None:
         if self._action_task is not None:
             return
+        self._stop_motion_sources()
         self._stop_event.clear()
         self.setCursor(Qt.CursorShape.WaitCursor)
         self._info_panel.set_current_action(action.label_zh)
@@ -1170,6 +1295,7 @@ class MainWindow(QMainWindow):
         if self._action_task is not None:
             QMessageBox.information(self, "宏功能", "当前已有动作在执行。")
             return
+        self._stop_motion_sources()
         self._stop_event.clear()
         self.setCursor(Qt.CursorShape.WaitCursor)
         self._info_panel.set_current_action("宏执行")
@@ -1212,8 +1338,13 @@ class MainWindow(QMainWindow):
         self._action_library_panel.set_loading(False)
         self._action_library_panel.finish_progress(result)
         self._macro_btn.setEnabled(True)
+        self._connect_btn.setEnabled(True)
+        self._settings_btn.setEnabled(True)
         self._info_panel.set_current_action("--")
-        self._info_panel.set_status(result, ok=not any(word in result for word in ("失败", "错误", "停止")))
+        self._info_panel.set_status(
+            result,
+            ok=not any(word in result for word in ("失败", "错误", "停止", "未连接", "无法", "无效", "为空", "未识别")),
+        )
         self._refresh_device_overview()
 
     def closeEvent(self, event) -> None:

@@ -51,7 +51,8 @@ class MacroService:
         stop_event = stop_event or threading.Event()
         if not self._steps:
             return False, "宏队列为空"
-        for step in self._steps:
+        # 执行期间宏弹窗仍可编辑队列，先做快照，避免迭代中列表被修改导致跳步/重复
+        for step in list(self._steps):
             for _ in range(step.repeat):
                 if stop_event.is_set():
                     return False, "宏执行已停止"

@@ -161,7 +161,7 @@ export O6_FAST_MODE=1
 .\run_bridge.ps1 --json pose --preset open_hand
 ```
 
-当前 JSON 输出顶层都会带 `ok`。
+命令正常执行时，JSON 输出顶层都会带 `ok`；若在启动阶段就失败（例如脚本模式 Python 版本低于 3.12、配置文件 JSON 解析失败），可能直接输出异常文本而不是 JSON。
 
 ## 风险边界
 
@@ -189,8 +189,11 @@ python .\tools\o6_bridge.py pose --preset power_grip --allow-risky
 碰撞检查：
 
 ```powershell
-python .\tools\o6_bridge.py pose --preset close_hand --collision-check
-python .\tools\o6_bridge.py pose --preset close_hand --collision-stop
+python .\tools\o6_bridge.py pose --preset pinch_medium --collision-check
+python .\tools\o6_bridge.py pose --preset pinch_medium --collision-stop
+# close_hand 属于高风险预设，确认风险后还需追加 --allow-risky
+python .\tools\o6_bridge.py pose --preset close_hand --collision-check --allow-risky
+python .\tools\o6_bridge.py pose --preset close_hand --collision-stop --allow-risky
 ```
 
 注意：当前的碰撞检查是**动作前的基线扭矩检查**，不是动作执行过程中的实时急停。
@@ -200,7 +203,7 @@ python .\tools\o6_bridge.py pose --preset close_hand --collision-stop
 ## 怎么接 OpenClaw
 
 1. 先把这个目录复制到目标机器
-2. 修改 `PROMPT.md` 里唯一的目录占位符
+2. 把 `PROMPT.md` 中所有 `__PROMPT_VERSION_DIR__` 占位符替换为实际目录（应用内「OpenClaw 调用说明」会自动替换）
 3. 把 `PROMPT.md` 内容发给 OpenClaw
 4. 让它先执行 `doctor`
 

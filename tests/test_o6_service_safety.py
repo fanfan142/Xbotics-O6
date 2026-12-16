@@ -35,12 +35,15 @@ class FakeO6:
         self.speed = FakeMotionManager()
         self.stop_polling_calls = 0
         self.close_calls = 0
+        self.events: list[str] = []
 
     def stop_polling(self):
         self.stop_polling_calls += 1
+        self.events.append("stop_polling")
 
     def close(self):
         self.close_calls += 1
+        self.events.append("close")
 
 
 def test_connect_stops_auto_polling(monkeypatch):
@@ -68,6 +71,7 @@ def test_disconnect_stops_polling_before_close(monkeypatch):
 
     assert hand.stop_polling_calls >= 2
     assert hand.close_calls == 1
+    assert hand.events == ["stop_polling", "stop_polling", "close"]
     assert service.is_connected is False
 
 
@@ -90,6 +94,7 @@ def test_set_angles_failure_stops_polling_before_close(monkeypatch):
 
     assert hand.stop_polling_calls >= 2
     assert hand.close_calls == 1
+    assert hand.events == ["stop_polling", "stop_polling", "close"]
     assert service.is_connected is False
 
 
@@ -109,10 +114,63 @@ def test_set_angles_speed_protection_interpolates(monkeypatch):
     assert service.set_angles([70, 100, 100, 100, 100, 100]) is True
 
     assert len(created[0].angle.commands) == 4
+    assert created[0].angle.commands[0] == [100, 100, 100, 100, 100, 100]
     assert created[0].angle.commands[-1] == [70, 100, 100, 100, 100, 100]
+    for previous, current in zip(created[0].angle.commands, created[0].angle.commands[1:]):
+        assert max(abs(a - b) for a, b in zip(previous, current)) <= 10.0 + 1e-9
 
 
-def test_execute_preset_sends_single_legacy_command(monkeypatch):
+def test_execute_preset_uses_speed_protected_interpolation(monkeypatch):
+    created = []
+
+    def fake_o6(*args, **kwargs):
+        hand = FakeO6()
+        hand.angle.current = [100.0] * 6
+        created.append(hand)
+        return hand
+
+    monkeypatch.setattr("app.services.o6_service.O6", fake_o6)
+
+    service = O6Service(max_sdk_step_per_command=10.0, command_interval_s=0.0)
+    assert service.connect() is True
+    assert service.execute_preset("open_hand") is True
+    assert service.execute_preset("close_hand") is True
+
+    commands = created[0].angle.commands
+    assert commands[0] == [100.0] * 6
+    assert commands[-1] == [12.0, 42.0, 12.0, 12.0, 12.0, 12.0]
+    assert len(commands) == 10  # ceil(88 / 10) + 1 初始确认帧
+    for previous, current in zip(commands, commands[1:]):
+        assert max(abs(a - b) for a, b in zip(previous, current)) <= 10.0 + 1e-9
+
+
+def test_connect_failure_stops_polling_and_closes_hand(monkeypatch):
+    created = []
+
+    class FailingDefaultsO6(FakeO6):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+            def boom(values):
+                raise RuntimeError("speed write failed")
+
+            self.speed.set_speeds = boom
+
+    monkeypatch.setattr("app.services.o6_service.O6", lambda *args, **kwargs: FailingDefaultsO6())
+
+    service = O6Service()
+    assert service.connect() is False
+
+    hand = created[0]
+    assert hand.events == ["stop_polling", "stop_polling", "close"]
+    assert hand.close_calls == 1
+    assert service.is_connected is False
+    assert service._hand is None
+    assert "speed write failed" in (service.connection_error or "")
+
+
+def test_set_angles_rejects_nonfinite_or_out_of_range_targets(monkeypatch):
     created = []
 
     def fake_o6(*args, **kwargs):
@@ -122,15 +180,18 @@ def test_execute_preset_sends_single_legacy_command(monkeypatch):
 
     monkeypatch.setattr("app.services.o6_service.O6", fake_o6)
 
-    service = O6Service(max_sdk_step_per_command=1.0, command_interval_s=0.0)
+    service = O6Service()
     assert service.connect() is True
-    assert service.execute_preset("open_hand") is True
-    assert service.execute_preset("close_hand") is True
+    assert service.set_angles([float("nan"), 50, 50, 50, 50, 50]) is False
+    assert created[0].angle.commands == []
+    assert created[0].events == ["stop_polling", "stop_polling", "close"]
+    assert service.is_connected is False
 
-    assert created[0].angle.commands == [
-        [100, 100, 100, 100, 100, 100],
-        [12, 42, 12, 12, 12, 12],
-    ]
+    assert service.connect() is True
+    assert service.set_angles([101, 50, 50, 50, 50, 50]) is False
+    assert created[1].angle.commands == []
+    assert service.is_connected is False
+    assert service.set_angles([50] * 6) is False
 
 
 def test_connect_applies_motion_defaults(monkeypatch):

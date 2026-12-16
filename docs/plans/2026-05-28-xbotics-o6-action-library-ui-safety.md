@@ -1,5 +1,7 @@
 # Xbotics O6 Action Library UI Safety Implementation Plan
 
+> **历史文档（2026-05-28）**：本文是当时的实施计划与上下文记录，不是当前状态说明。文中的提交哈希（如 `161435b`）、任务清单进度、`<repo-root>`/`<work-root>`/`<dataset-root>` 等占位路径均可能已过期或仅存在于当时的本机；当前用法与最新状态请以仓库根目录 `README.md` 和实际代码为准。
+
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 
 **Goal:** 在 `<repo-root>` 中，把 Xbotics O6 控制台改造成干净可维护的真机控制仓库，新增官方数据集 O6 时序动作库、集中任务库 UI、宏功能入口和软件级速度/电流/过冲保护。

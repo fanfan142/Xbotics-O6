@@ -22,3 +22,13 @@ def test_save_and_load_app_config(tmp_path: Path):
     loaded = load_app_config(path)
 
     assert loaded.ui.show_temperature is True
+
+
+def test_load_app_config_falls_back_to_defaults_on_corrupt_file(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text("{not valid json", encoding="utf-8")
+
+    assert load_app_config(path) == AppConfig()
+
+    path.write_text("[]", encoding="utf-8")
+    assert load_app_config(path) == AppConfig()

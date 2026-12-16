@@ -58,7 +58,7 @@ Xbotics O6 控制台 使用说明
 五、常见问题
 ------------
 - 摄像头打不开：检查设备是否被其他程序占用
-- O6 未连接：检查供电、CAN 接口、runtime/config.json 配置
+- O6 未连接：检查供电、CAN 接口，以及程序目录下 _internal\runtime\config.json 的配置
 - 手势识别不准：重新进行标定
 
 六、注意事项
